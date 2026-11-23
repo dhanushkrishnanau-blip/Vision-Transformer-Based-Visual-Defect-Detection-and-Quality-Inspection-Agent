@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   getHealth,
   getInspections,
@@ -8,12 +8,14 @@ import {
   getReportInfo,
   getReviews,
   getTickets,
+  inspectLiveFrame,
   resolveReview,
+  uploadInspection,
   updateTicket,
 } from './api.js'
 import './styles.css'
 
-const pages = ['Overview', 'Inspections', 'Tickets', 'Review queue', 'Reports']
+const pages = ['Overview', 'Inspections', 'Live Inspection', 'Tickets', 'Review queue', 'Reports']
 const decisions = ['normal', 'uncertain', 'defect']
 const statuses = ['open', 'in_progress', 'closed']
 
@@ -46,6 +48,74 @@ function DataTable({ headers, children }) {
         <thead><tr>{headers.map((header) => <th key={header}>{header}</th>)}</tr></thead>
         <tbody>{children}</tbody>
       </table>
+    </div>
+  )
+}
+
+function RoiSelector({ src, box, onChange, interactive = false, alt }) {
+  const startRef = useRef(null)
+  const [draft, setDraft] = useState(null)
+
+  function pointFromEvent(event) {
+    const bounds = event.currentTarget.getBoundingClientRect()
+    return {
+      x: Math.max(0, Math.min(1, (event.clientX - bounds.left) / bounds.width)),
+      y: Math.max(0, Math.min(1, (event.clientY - bounds.top) / bounds.height)),
+    }
+  }
+
+  function rectangle(start, end) {
+    return {
+      x1: Math.min(start.x, end.x),
+      y1: Math.min(start.y, end.y),
+      x2: Math.max(start.x, end.x),
+      y2: Math.max(start.y, end.y),
+    }
+  }
+
+  function startSelection(event) {
+    if (!interactive) return
+    event.preventDefault()
+    event.currentTarget.setPointerCapture(event.pointerId)
+    startRef.current = pointFromEvent(event)
+    setDraft(rectangle(startRef.current, startRef.current))
+  }
+
+  function updateSelection(event) {
+    if (!startRef.current) return
+    setDraft(rectangle(startRef.current, pointFromEvent(event)))
+  }
+
+  function finishSelection(event) {
+    if (!startRef.current) return
+    const selected = rectangle(startRef.current, pointFromEvent(event))
+    startRef.current = null
+    setDraft(null)
+    if (selected.x2 - selected.x1 >= 0.02 && selected.y2 - selected.y1 >= 0.02) {
+      onChange(selected)
+    }
+  }
+
+  const visibleBox = draft || box
+  return (
+    <div
+      className={`roi-selector-stage ${interactive ? 'selecting' : ''}`}
+      onPointerDown={startSelection}
+      onPointerMove={updateSelection}
+      onPointerUp={finishSelection}
+      style={{ touchAction: interactive ? 'none' : 'auto' }}
+    >
+      <img src={src} alt={alt} draggable="false" />
+      {visibleBox && (
+        <svg className="roi-selection" viewBox="0 0 1 1" preserveAspectRatio="none" aria-hidden="true">
+          <rect
+            x={visibleBox.x1}
+            y={visibleBox.y1}
+            width={visibleBox.x2 - visibleBox.x1}
+            height={visibleBox.y2 - visibleBox.y1}
+          />
+        </svg>
+      )}
     </div>
   )
 }
@@ -140,6 +210,9 @@ function Dashboard() {
             setError={setError}
           />
         )}
+        {page === 'Live Inspection' && (
+          <LiveInspectionPage refresh={refresh} />
+        )}
         {page === 'Tickets' && (
           <TicketsPage
             filters={ticketFilters}
@@ -164,6 +237,316 @@ function Dashboard() {
         )}
       </main>
     </div>
+  )
+}
+
+function LiveInspectionPage({ refresh }) {
+  const videoRef = useRef(null)
+  const canvasRef = useRef(null)
+  const streamRef = useRef(null)
+  const timerRef = useRef(null)
+  const requestRef = useRef(null)
+  const busyRef = useRef(false)
+  const inspectionActiveRef = useRef(false)
+  const mountedRef = useRef(false)
+  const latestFrameRef = useRef(null)
+  const previewUrlRef = useRef('')
+  const [cameraActive, setCameraActive] = useState(false)
+  const [startingCamera, setStartingCamera] = useState(false)
+  const [inspectionActive, setInspectionActive] = useState(false)
+  const [frameBusy, setFrameBusy] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const [cameraError, setCameraError] = useState('')
+  const [status, setStatus] = useState('Start the camera to begin.')
+  const [framePreviewUrl, setFramePreviewUrl] = useState('')
+  const [latestResult, setLatestResult] = useState(null)
+  const [savedResult, setSavedResult] = useState(null)
+  const [selectedRoi, setSelectedRoi] = useState(null)
+  const [roiSelectionMode, setRoiSelectionMode] = useState(false)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      // Stop camera tracks and cancel browser work when this page is left.
+      mountedRef.current = false
+      inspectionActiveRef.current = false
+      if (timerRef.current !== null) globalThis.clearInterval(timerRef.current)
+      requestRef.current?.abort()
+      streamRef.current?.getTracks().forEach((track) => track.stop())
+      if (previewUrlRef.current) URL.revokeObjectURL(previewUrlRef.current)
+    }
+  }, [])
+
+  async function startCamera() {
+    setCameraError('')
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setCameraError('This browser does not provide camera access. Open the dashboard on localhost or HTTPS.')
+      return
+    }
+    setStartingCamera(true)
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { width: { ideal: 640 }, height: { ideal: 480 } },
+        audio: false,
+      })
+      if (!mountedRef.current) {
+        stream.getTracks().forEach((track) => track.stop())
+        return
+      }
+      streamRef.current = stream
+      videoRef.current.srcObject = stream
+      await videoRef.current.play()
+      setCameraActive(true)
+      setStatus('Capture a reference frame and select the whole bottle before inspection.')
+    } catch (cameraFailure) {
+      if (!mountedRef.current) return
+      streamRef.current?.getTracks().forEach((track) => track.stop())
+      streamRef.current = null
+      if (videoRef.current) videoRef.current.srcObject = null
+      const messages = {
+        NotAllowedError: 'Camera permission was denied. Allow camera access in your browser and try again.',
+        NotFoundError: 'No camera was found. Connect a camera and try again.',
+        NotReadableError: 'The camera is busy in another application.',
+      }
+      setCameraError(messages[cameraFailure.name] || 'The camera could not be started.')
+      setCameraActive(false)
+    } finally {
+      if (mountedRef.current) setStartingCamera(false)
+    }
+  }
+
+  function stopInspection(message = 'Live inspection stopped.') {
+    inspectionActiveRef.current = false
+    if (timerRef.current !== null) {
+      globalThis.clearInterval(timerRef.current)
+      timerRef.current = null
+    }
+    if (mountedRef.current) {
+      setInspectionActive(false)
+      setStatus(message)
+    }
+  }
+
+  function stopCamera() {
+    stopInspection('Camera stopped.')
+    streamRef.current?.getTracks().forEach((track) => track.stop())
+    streamRef.current = null
+    if (videoRef.current) videoRef.current.srcObject = null
+    setCameraActive(false)
+    setSelectedRoi(null)
+    setRoiSelectionMode(false)
+  }
+
+  async function captureFrame() {
+    const video = videoRef.current
+    const canvas = canvasRef.current
+    if (!video || !canvas || video.readyState < 2 || !video.videoWidth || !video.videoHeight) {
+      throw new Error('Wait for a camera frame before capturing.')
+    }
+    const scale = Math.min(1, 640 / Math.max(video.videoWidth, video.videoHeight))
+    canvas.width = Math.max(1, Math.round(video.videoWidth * scale))
+    canvas.height = Math.max(1, Math.round(video.videoHeight * scale))
+    const context = canvas.getContext('2d')
+    if (!context) throw new Error('The browser could not prepare a camera frame.')
+    context.drawImage(video, 0, 0, canvas.width, canvas.height)
+    const frame = await new Promise((resolve) => {
+      canvas.toBlob(resolve, 'image/jpeg', 0.82)
+    })
+    if (!frame) throw new Error('The browser could not encode a camera frame.')
+    latestFrameRef.current = frame
+    const nextPreviewUrl = URL.createObjectURL(frame)
+    if (previewUrlRef.current) URL.revokeObjectURL(previewUrlRef.current)
+    previewUrlRef.current = nextPreviewUrl
+    if (mountedRef.current) setFramePreviewUrl(nextPreviewUrl)
+    return frame
+  }
+
+  async function captureRoiFrame() {
+    try {
+      setLatestResult(null)
+      setRoiSelectionMode(true)
+      await captureFrame()
+      setStatus('Drag around the complete bottle, including a small border.')
+    } catch (captureFailure) {
+      setRoiSelectionMode(false)
+      setCameraError(captureFailure.message)
+    }
+  }
+
+  async function inspectFrame() {
+    // Drop this timer tick rather than queueing another request behind a slow frame.
+    if (!inspectionActiveRef.current || busyRef.current) return
+    busyRef.current = true
+    setFrameBusy(true)
+    const controller = new AbortController()
+    requestRef.current = controller
+    try {
+      const frame = await captureFrame()
+      if (!inspectionActiveRef.current || controller.signal.aborted) return
+      setStatus('Sending captured frame to PatchCore…')
+      const result = await inspectLiveFrame(frame, controller.signal, selectedRoi)
+      if (!mountedRef.current) return
+      setLatestResult(result)
+      setCameraError('')
+      if (result.roi_status === 'no_bottle') {
+        setStatus('No bottle detected. Center one bottle in the camera view.')
+      } else if (result.roi_status === 'multiple_bottles') {
+        setStatus('Multiple bottles detected. Show one bottle at a time.')
+      } else {
+        setStatus(
+          inspectionActiveRef.current
+            ? `Latest frame classified as ${result.decision}.`
+            : `Inspection stopped. Last frame: ${result.decision}.`,
+        )
+      }
+    } catch (frameFailure) {
+      if (frameFailure.name === 'AbortError') return
+      if (!mountedRef.current) return
+      inspectionActiveRef.current = false
+      if (timerRef.current !== null) {
+        globalThis.clearInterval(timerRef.current)
+        timerRef.current = null
+      }
+      setInspectionActive(false)
+      setStatus('Live inspection paused after an error.')
+      setCameraError(frameFailure.message)
+    } finally {
+      busyRef.current = false
+      requestRef.current = null
+      if (mountedRef.current) setFrameBusy(false)
+    }
+  }
+
+  function startInspection() {
+    if (!streamRef.current || inspectionActiveRef.current || saving) return
+    if (!selectedRoi) {
+      setStatus('Capture a reference frame and select the whole bottle first.')
+      return
+    }
+    setCameraError('')
+    setRoiSelectionMode(false)
+    inspectionActiveRef.current = true
+    setInspectionActive(true)
+    setStatus('Capturing frames every 2 seconds. Busy frames are skipped.')
+    void inspectFrame()
+    timerRef.current = globalThis.setInterval(() => {
+      if (!busyRef.current) void inspectFrame()
+    }, 2000)
+  }
+
+  async function saveInspection() {
+    if (saving || busyRef.current) return
+    if (!selectedRoi) {
+      setCameraError('Capture a frame and select the whole bottle before saving.')
+      return
+    }
+    stopInspection('Preparing inspection to save.')
+    setSaving(true)
+    setCameraError('')
+    try {
+      const frame = streamRef.current ? await captureFrame() : latestFrameRef.current
+      if (!frame) throw new Error('Start the camera or capture a frame before saving.')
+      const image = new File([frame], 'live-frame.jpg', { type: 'image/jpeg' })
+      const result = await uploadInspection(image, selectedRoi)
+      if (!mountedRef.current) return
+      setSavedResult(result)
+      setLatestResult((current) => current || result)
+      setStatus(`Inspection ${result.inspection_id} was saved.`)
+      refresh()
+    } catch (saveFailure) {
+      if (mountedRef.current) setCameraError(saveFailure.message)
+    } finally {
+      if (mountedRef.current) setSaving(false)
+    }
+  }
+
+  const hasPrediction = latestResult
+    && (!latestResult.roi_status || latestResult.roi_status === 'detected')
+  const frameSize = latestResult?.frame_size
+  const roiBox = latestResult?.roi_bbox
+  const displayRoi = hasPrediction && frameSize && roiBox
+    ? {
+      x1: roiBox.x1 / frameSize.width,
+      y1: roiBox.y1 / frameSize.height,
+      x2: roiBox.x2 / frameSize.width,
+      y2: roiBox.y2 / frameSize.height,
+    }
+    : selectedRoi
+
+  return (
+    <section className="page-section live-inspection">
+      <div className="section-heading">
+        <div><p className="eyebrow">CAMERA-BASED QUALITY CHECK</p><h2>Live Inspection</h2></div>
+      </div>
+      <p className="muted">Capture a reference frame and drag around the complete bottle. Frames are reduced to a maximum 640-pixel side and analyzed every 2 seconds inside that selected region.</p>
+      {cameraError && <div className="notice error" role="alert">{cameraError}</div>}
+      <div className="live-controls panel">
+        <div className="button-row">
+          <button className="button primary" onClick={startCamera} disabled={cameraActive || startingCamera || saving}>
+            {startingCamera ? 'Starting camera…' : 'Start Camera'}
+          </button>
+          <button className="button secondary" onClick={stopCamera} disabled={!cameraActive || saving}>Stop Camera</button>
+          <button className="button secondary" onClick={captureRoiFrame} disabled={!cameraActive || inspectionActive || frameBusy || saving}>Capture ROI frame</button>
+          <button className="button secondary" onClick={() => { setSelectedRoi(null); setRoiSelectionMode(true); setStatus('Drag around the complete bottle in the captured frame.') }} disabled={!framePreviewUrl || inspectionActive || saving}>Reselect ROI</button>
+          <button className="button secondary" onClick={() => { setSelectedRoi(null); setRoiSelectionMode(false) }} disabled={!selectedRoi || inspectionActive || saving}>Clear ROI</button>
+          <button className="button success" onClick={startInspection} disabled={!cameraActive || !selectedRoi || inspectionActive || saving}>Start Inspection</button>
+          <button className="button secondary" onClick={() => stopInspection()} disabled={!inspectionActive}>Stop Inspection</button>
+          <button className="button primary" onClick={saveInspection} disabled={saving || frameBusy || !selectedRoi || (!cameraActive && !latestFrameRef.current)}>
+            {saving ? 'Saving inspection…' : 'Capture and Save Inspection'}
+          </button>
+        </div>
+        <p className="live-status" role="status">{frameBusy ? 'Processing a camera frame…' : status}</p>
+      </div>
+      <div className="live-grid">
+        <article className="panel">
+          <div className="panel-heading"><div><p className="eyebrow">CAMERA FEED</p><h3>{cameraActive ? 'Camera connected' : 'Camera stopped'}</h3></div></div>
+          <video ref={videoRef} className="live-video" autoPlay muted playsInline aria-label="Live laptop camera preview" />
+          <canvas ref={canvasRef} className="capture-canvas" aria-hidden="true" />
+        </article>
+        <article className="panel live-result">
+          <div className="panel-heading"><div><p className="eyebrow">LATEST PREDICTION</p><h3>Frame result</h3></div></div>
+          {hasPrediction ? (
+            <div className="live-metrics">
+              <p><span>Anomaly score</span><strong>{Number(latestResult.anomaly_score).toFixed(5)}</strong></p>
+              <p><span>Prediction</span><strong className={`live-decision ${latestResult.decision}`}>{latestResult.decision === 'defect' ? 'Defect' : 'Normal'}</strong></p>
+              <p><span>Processing time</span><strong>{Number(latestResult.processing_time_seconds).toFixed(2)} s</strong></p>
+            </div>
+          ) : latestResult?.roi_status === 'no_bottle' ? (
+            <Empty>No bottle detected. Center one bottle in view.</Empty>
+          ) : latestResult?.roi_status === 'multiple_bottles' ? (
+            <Empty>Multiple bottles detected. Inspect one bottle at a time.</Empty>
+          ) : <Empty>No frame has been analyzed yet.</Empty>}
+        </article>
+      </div>
+      <div className="live-grid live-visuals">
+        {framePreviewUrl && (
+          <figure className="panel">
+            <figcaption>{roiSelectionMode ? 'Drag to select the full bottle ROI' : 'Latest captured frame and ROI'}</figcaption>
+            <RoiSelector
+              src={framePreviewUrl}
+              alt="Latest captured camera frame"
+              box={displayRoi}
+              interactive={roiSelectionMode}
+              onChange={(box) => {
+                setSelectedRoi(box)
+                setRoiSelectionMode(false)
+                setStatus('Bottle ROI selected. Start inspection when ready.')
+              }}
+            />
+          </figure>
+        )}
+        {hasPrediction && latestResult.roi_data_url && (
+          <figure className="panel"><figcaption>Detected bottle ROI</figcaption><img src={latestResult.roi_data_url} alt="Cropped bottle region" /></figure>
+        )}
+        {hasPrediction && <figure className="panel"><figcaption>ROI anomaly heatmap</figcaption><img src={latestResult.heatmap_data_url} alt="PatchCore heatmap mapped to the camera frame" /></figure>}
+        {hasPrediction && <figure className="panel"><figcaption>Full-frame heatmap overlay</figcaption><img src={latestResult.overlay_data_url} alt="PatchCore ROI heatmap overlaid on the original frame" /></figure>}
+      </div>
+      {savedResult && (
+        <div className="notice upload-result" role="status">
+          Saved inspection {savedResult.inspection_id}: {savedResult.decision}, score {Number(savedResult.anomaly_score).toFixed(5)}.
+        </div>
+      )}
+    </section>
   )
 }
 
@@ -229,6 +612,17 @@ function InspectionsPage({ filter, setFilter, selectedId, setSelectedId, setErro
   const [detail, setDetail] = useState(null)
   const [loadingList, setLoadingList] = useState(true)
   const [loadingDetail, setLoadingDetail] = useState(false)
+  const [uploading, setUploading] = useState(false)
+  const [uploadResult, setUploadResult] = useState(null)
+  const [previewUrl, setPreviewUrl] = useState('')
+  const [selectedUploadRoi, setSelectedUploadRoi] = useState(null)
+  const fileInputRef = useRef(null)
+
+  useEffect(() => {
+    return () => {
+      if (previewUrl) URL.revokeObjectURL(previewUrl)
+    }
+  }, [previewUrl])
 
   useEffect(() => {
     let active = true
@@ -261,17 +655,102 @@ function InspectionsPage({ filter, setFilter, selectedId, setSelectedId, setErro
     return () => { active = false }
   }, [selectedId, setError])
 
+  async function handleUpload(event) {
+    event.preventDefault()
+    const file = event.currentTarget.elements.uploadFile?.files?.[0]
+    if (!file) {
+      setError('Choose a bottle image before uploading.')
+      return
+    }
+    setUploading(true)
+    setUploadResult(null)
+    try {
+      const result = await uploadInspection(file, selectedUploadRoi)
+      setUploadResult(result)
+      setFilter('all')
+      setSelectedId(result.inspection_id)
+    } catch (requestError) {
+      setError(requestError.message)
+    } finally {
+      setUploading(false)
+    }
+  }
+
+  function handleFileSelection(event) {
+    const file = event.currentTarget.files?.[0]
+    if (!file) return
+    const allowedExtensions = /\.(jpg|jpeg|png|bmp|tif|tiff)$/i
+    if (!allowedExtensions.test(file.name)) {
+      setError('Choose a JPG, PNG, BMP, TIFF or TIF bottle image.')
+      event.currentTarget.value = ''
+      if (previewUrl) {
+        URL.revokeObjectURL(previewUrl)
+        setPreviewUrl('')
+      }
+      setSelectedUploadRoi(null)
+      return
+    }
+    if (file.size > 10 * 1024 * 1024) {
+      setError('Choose an image smaller than 10 MB.')
+      event.currentTarget.value = ''
+      if (previewUrl) {
+        URL.revokeObjectURL(previewUrl)
+        setPreviewUrl('')
+      }
+      return
+    }
+    if (previewUrl) URL.revokeObjectURL(previewUrl)
+    setPreviewUrl(URL.createObjectURL(file))
+    setSelectedUploadRoi(null)
+  }
+
+  function removePreview(event) {
+    if (previewUrl) URL.revokeObjectURL(previewUrl)
+    setPreviewUrl('')
+    setSelectedUploadRoi(null)
+    if (fileInputRef.current) fileInputRef.current.value = ''
+  }
+
   return (
     <section className="page-section">
       <div className="section-heading">
         <div><p className="eyebrow">IMAGE REVIEW</p><h2>Inspection records</h2></div>
-        <label className="filter-control">Decision
-          <select value={filter} onChange={(event) => { setSelectedId(null); setFilter(event.target.value) }}>
-            <option value="all">All decisions</option>
-            {decisions.map((item) => <option key={item} value={item}>{item}</option>)}
-          </select>
-        </label>
+        <div className="upload-controls">
+          <form className="upload-form" onSubmit={handleUpload}>
+            <input ref={fileInputRef} name="uploadFile" type="file" accept=".jpg,.jpeg,.png,.bmp,.tif,.tiff,image/jpeg,image/png,image/bmp,image/tiff" onChange={handleFileSelection} />
+            <button className="button primary" type="submit" disabled={uploading}>
+              {uploading ? 'Inspecting…' : 'Upload inspection'}
+            </button>
+          </form>
+          <label className="filter-control">Decision
+            <select value={filter} onChange={(event) => { setSelectedId(null); setFilter(event.target.value) }}>
+              <option value="all">All decisions</option>
+              {decisions.map((item) => <option key={item} value={item}>{item}</option>)}
+            </select>
+          </label>
+        </div>
       </div>
+      {uploadResult && (
+        <div className="notice upload-result" role="status">
+          Uploaded {uploadResult.filename}: score {Number(uploadResult.anomaly_score).toFixed(5)}, decision {uploadResult.decision}.
+        </div>
+      )}
+      {previewUrl && (
+        <div className="preview-card" role="group" aria-label="Selected image preview">
+          <div className="preview-heading">
+            <strong>{selectedUploadRoi ? 'Manual bottle ROI selected' : 'Image preview (drag to select ROI)'}</strong>
+            <button type="button" className="button secondary compact" onClick={removePreview}>Remove preview</button>
+          </div>
+          <RoiSelector
+            src={previewUrl}
+            alt="Preview of the selected bottle image"
+            box={selectedUploadRoi}
+            interactive
+            onChange={setSelectedUploadRoi}
+          />
+          <p className="muted small">A bright-background image can be segmented automatically; for other backgrounds, drag around the complete bottle before uploading.</p>
+        </div>
+      )}
       {loadingList ? <Loading /> : inspections.length === 0 ? <Empty>No inspections match this filter.</Empty> : (
         <DataTable headers={['ID', 'Image', 'Score', 'Decision', 'Ticket status']}>
           {inspections.map((inspection) => {
@@ -324,6 +803,14 @@ function InspectionDetail({ detail }) {
       <div className="image-pair">
         <figure><figcaption>Original image</figcaption><img src={`/api/images/original/${inspection.id}`} alt="Original inspected product" /></figure>
         <figure><figcaption>Anomaly heatmap</figcaption><img src={`/api/images/heatmap/${inspection.id}`} alt="Heatmap highlighting possible defects" /></figure>
+        {String(inspection.image_path || '').includes('/inspections/') && (
+          <>
+            {detail.roi_available && (
+              <figure><figcaption>Detected bottle ROI</figcaption><img src={`/api/images/roi/${inspection.id}`} alt="Cropped bottle region used for inspection" /></figure>
+            )}
+            <figure><figcaption>Heatmap overlay</figcaption><img src={`/api/images/overlay/${inspection.id}`} alt="Anomaly heatmap overlay" /></figure>
+          </>
+        )}
       </div>
       <div className="panel score-panel">
         <div className="panel-heading"><div><p className="eyebrow">MODEL SCORE</p><h3>{score.toFixed(5)}</h3></div><StatusBadge value={inspection.decision} /></div>

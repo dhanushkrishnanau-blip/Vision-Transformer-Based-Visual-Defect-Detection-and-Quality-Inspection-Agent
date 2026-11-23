@@ -2,11 +2,15 @@
 async function request(path, options = {}) {
   let response
   try {
+    const isFormData = options.body instanceof FormData
     response = await fetch(path, {
       ...options,
-      headers: { 'Content-Type': 'application/json', ...options.headers },
+      headers: isFormData
+        ? { ...options.headers }
+        : { 'Content-Type': 'application/json', ...options.headers },
     })
-  } catch {
+  } catch (requestError) {
+    if (requestError?.name === 'AbortError') throw requestError
     throw new Error('The backend could not be reached. Make sure it is running.')
   }
   if (!response.ok) {
@@ -38,6 +42,18 @@ export const getHealth = () => json('/api/health')
 export const getOverview = () => json('/api/overview')
 export const getInspections = (filters = {}) => json(`/api/inspections${queryString({ limit: 500, ...filters })}`)
 export const getInspection = (id) => json(`/api/inspections/${encodeURIComponent(id)}`)
+export const uploadInspection = (file, roiBBox = null) => {
+  const body = new FormData()
+  body.append('file', file)
+  if (roiBBox) body.append('roi_bbox', JSON.stringify(roiBBox))
+  return json('/api/inspections/upload', { method: 'POST', body })
+}
+export const inspectLiveFrame = (file, signal, roiBBox) => {
+  const body = new FormData()
+  body.append('file', file, 'live-frame.jpg')
+  body.append('roi_bbox', JSON.stringify(roiBBox))
+  return json('/api/live-inspections/frame', { method: 'POST', body, signal })
+}
 export const getTickets = (filters = {}) => json(`/api/tickets${queryString(filters)}`)
 export const getReviews = (pending = false) => json(`/api/reviews${queryString({ pending: pending ? 'true' : '' })}`)
 export const getReportInfo = (ticketId) => json(`/api/reports/${encodeURIComponent(ticketId)}`)

@@ -61,6 +61,17 @@ button:focus-visible, select:focus-visible, textarea:focus-visible, a:focus-visi
 .notice.error { display: flex; justify-content: space-between; align-items: center; gap: 14px; border: 1px solid #efc0c3; color: #8c282d; background: #fff0f1; }
 .page-section { display: grid; gap: 20px; }
 .section-heading { display: flex; align-items: end; justify-content: space-between; gap: 20px; }
+.upload-controls { display: flex; align-items: end; gap: 12px; }
+.upload-form { display: flex; align-items: center; gap: 8px; }
+.upload-form input[type="file"] { max-width: 220px; padding: 7px; border: 1px solid #ccd6e0; border-radius: 7px; background: #fff; font-size: 12px; }
+.upload-result { border: 1px solid #add4c1; color: #286d50; background: #edf8f2; }
+.preview-card { max-width: 520px; padding: 12px; border: 1px solid var(--border); border-radius: 9px; background: #fff; }
+.preview-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
+.roi-selector-stage { position: relative; width: 100%; overflow: hidden; border-radius: 7px; background: #edf1f5; }
+.roi-selector-stage.selecting { cursor: crosshair; }
+.roi-selector-stage img { display: block; width: 100%; height: auto; user-select: none; pointer-events: none; }
+.roi-selection { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.roi-selection rect { fill: #22d3a622; stroke: #22d3a6; stroke-width: 0.006; vector-effect: non-scaling-stroke; }
 .section-heading h2 { margin: 0; color: var(--navy); font: 700 21px 'Segoe UI', Arial, sans-serif; overflow-wrap: anywhere; }
 .metric-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; }
 .metric-card, .panel { border: 1px solid var(--border); border-radius: 11px; background: var(--panel); box-shadow: 0 2px 8px #18344b08; }
@@ -124,6 +135,20 @@ tbody tr:last-child td { border-bottom: 0; }
 .button-row { display: flex; flex-wrap: wrap; gap: 10px; }.review-list { display: grid; gap: 15px; }.review-card { display: grid; gap: 16px; }.count-pill { padding: 6px 11px; border-radius: 20px; color: #81580b; background: var(--amber-soft); font-size: 12px; font-weight: 700; }
 .notes-label { display: grid; gap: 7px; color: #526477; font-size: 12px; font-weight: 700; }.notes-label textarea { resize: vertical; }
 .report-toolbar { display: flex; align-items: end; gap: 15px; }.report-toolbar .filter-control { flex: 1; }.report-frame { width: 100%; height: 76vh; min-height: 620px; border: 1px solid var(--border); border-radius: 9px; background: #fff; }
+.live-inspection > .muted { margin: -8px 0 0; }
+.live-controls { display: grid; gap: 12px; }
+.live-status { margin: 0; color: var(--muted); font-size: 13px; }
+.live-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+.live-video { display: block; width: 100%; min-height: 240px; max-height: 58vh; aspect-ratio: 4 / 3; border-radius: 8px; background: #0b1520; object-fit: contain; }
+.capture-canvas { display: none; }
+.live-metrics { display: grid; gap: 12px; }
+.live-metrics p { display: flex; justify-content: space-between; gap: 16px; margin: 0; padding: 12px 0; border-bottom: 1px solid var(--border); color: var(--muted); font-size: 13px; }
+.live-metrics strong { color: var(--navy); text-align: right; }
+.live-decision.normal { color: var(--green); }.live-decision.defect { color: var(--red); }.live-decision.uncertain { color: var(--amber); }
+.live-visuals figure { min-width: 0; margin: 0; }
+.live-visuals figcaption { margin-bottom: 10px; color: var(--muted); font-size: 12px; font-weight: 700; }
+.live-visuals img { display: block; width: 100%; max-height: 320px; border-radius: 7px; background: #edf1f5; object-fit: contain; }
+.live-visuals .roi-selector-stage img { max-height: none; object-fit: fill; }
 
 @media (max-width: 1100px) {
   .main-content { padding: 26px 24px 48px; }
@@ -145,6 +170,8 @@ tbody tr:last-child td { border-bottom: 0; }
   .overview-grid, .detail-grid { grid-template-columns: 1fr; }
   .image-pair { grid-template-columns: 1fr; }
   .image-pair img { height: 250px; }
+  .live-grid { grid-template-columns: 1fr; }
+  .live-controls .button-row { align-items: stretch; flex-direction: column; }
   .section-heading { align-items: flex-start; flex-direction: column; }
   .report-toolbar { align-items: stretch; flex-direction: column; }
 }

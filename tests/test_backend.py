@@ -2,11 +2,13 @@
 
 import struct
 import zlib
+from base64 import b64decode
 
 import pytest
 from fastapi.testclient import TestClient
 
 from agent.db import InMemoryDB
+from backend import inference_upload
 import backend.main as backend_main
 from backend.main import create_app
 
@@ -126,10 +128,11 @@ def client(database: InMemoryDB) -> TestClient:
     return TestClient(create_app(database))
 
 
-def test_health_and_overview(client: TestClient) -> None:
+def test_health_and_overview(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("DASHBOARD_OFFLINE", raising=False)
     health = client.get("/api/health")
     assert health.status_code == 200
-    assert health.json() == {"status": "ok", "offline": True}
+    assert health.json() == {"status": "ok", "offline": False}
 
     overview = client.get("/api/overview")
     assert overview.status_code == 200
@@ -174,11 +177,442 @@ def test_legacy_unreviewed_agent_placeholder_is_pending() -> None:
 
 def test_offline_mode_seeds_database_from_demo_csv(monkeypatch) -> None:
     monkeypatch.setenv("DASHBOARD_OFFLINE", "1")
-    client = TestClient(create_app())
+    application = create_app()
+    client = TestClient(application)
     health = client.get("/api/health")
     assert health.status_code == 200
-    assert health.json()["offline"] is True
+    assert health.json() == {"status": "ok", "offline": True}
+    assert application.state.database is None
     assert client.get("/api/overview").json()["total_inspections"] == 83
+    assert isinstance(application.state.database, InMemoryDB)
+
+
+def test_offline_seed_does_not_call_ollama(monkeypatch) -> None:
+    from agent import graph
+
+    def fail_if_called(_metadata):
+        raise AssertionError("Offline demo seeding must not call Ollama.")
+
+    monkeypatch.setenv("DASHBOARD_OFFLINE", "1")
+    monkeypatch.setattr(graph, "classify_inspection", fail_if_called)
+    client = TestClient(create_app())
+
+    response = client.get("/api/overview")
+
+    assert response.status_code == 200
+    assert response.json()["total_inspections"] == 83
+    assert response.json()["open_tickets"] > 0
+
+
+def test_upload_inspection_mocked_inference(
+    client: TestClient,
+    database: InMemoryDB,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    monkeypatch.setattr(backend_main, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(backend_main, "DATA_ROOT", tmp_path / "data" / "mvtec")
+
+    async def fake_save_upload(upload, inspection_id):
+        upload_root = tmp_path / "data" / "mvtec" / "bottle" / "inspections" / inspection_id
+        upload_root.mkdir(parents=True)
+        destination = upload_root / "original.png"
+        destination.write_bytes(_png_fixture())
+        return destination
+
+    monkeypatch.setattr(backend_main, "save_upload", fake_save_upload)
+    monkeypatch.setattr(
+        backend_main,
+        "call_patchcore_inference",
+        lambda image_path, inspection_id, *, roi_bbox=None: {
+            "inspection_id": inspection_id,
+            "anomaly_score": 0.934,
+            "predicted_label": True,
+            "decision": "defect",
+            "decision_source": "checkpoint_predicted_label",
+            "checkpoint_image_threshold": 38.8471,
+            "threshold_usage": "not_used_for_decision",
+            "model_name": "Anomalib PatchCore",
+            "model_version": "Patchcore/MVTecAD/bottle/v0",
+            "checkpoint_id": "model.ckpt",
+            "heatmap_path": str(
+                tmp_path / "demo_data" / "heatmaps" / "inspections" / inspection_id / "heatmap.png"
+            ),
+            "overlay_path": str(
+                tmp_path / "demo_data" / "heatmaps" / "inspections" / inspection_id / "overlay.png"
+            ),
+            "roi_path": str(
+                tmp_path / "demo_data" / "heatmaps" / "inspections" / inspection_id / "roi.png"
+            ),
+            "roi_heatmap_path": str(
+                tmp_path / "demo_data" / "heatmaps" / "inspections" / inspection_id / "roi_heatmap.png"
+            ),
+            "roi_status": "detected",
+            "roi_bbox": {"x1": 10, "y1": 20, "x2": 30, "y2": 50},
+            "roi_source": "foreground_contour",
+            "roi_confidence": None,
+            "_processing_time_seconds": 0.25,
+        },
+    )
+
+    response = client.post(
+        "/api/inspections/upload",
+        files={"file": ("bottle.png", _png_fixture(), "image/png")},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["filename"] == "bottle.png"
+    assert body["anomaly_score"] == 0.934
+    assert body["predicted_label"] is True
+    assert body["decision"] == "defect"
+    assert body["status"] == "completed"
+    assert body["original_url"].startswith("/api/images/original/")
+    assert body["heatmap_url"].startswith("/api/images/heatmap/")
+    assert body["overlay_url"].startswith("/api/images/overlay/")
+    assert body["roi_url"].startswith("/api/images/roi/")
+    assert body["roi_bbox"] == {"x1": 10, "y1": 20, "x2": 30, "y2": 50}
+    assert body["checkpoint_image_threshold"] == 38.8471
+    assert body["threshold_usage"] == "not_used_for_decision"
+    assert body["decision_source"] == "checkpoint_predicted_label"
+    assert body["processing_time_seconds"] == 0.25
+    assert len(database.list_inspections()) == 4
+
+
+def test_upload_returns_service_unavailable(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    async def fake_save_upload(upload, inspection_id):
+        upload_root = tmp_path / "bottle" / "inspections" / inspection_id
+        upload_root.mkdir(parents=True)
+        destination = upload_root / "original.png"
+        destination.write_bytes(_png_fixture())
+        return destination
+
+    def unavailable(image_path, inspection_id, **_kwargs):
+        raise backend_main.HTTPException(
+            status_code=503,
+            detail="PatchCore inference service is unavailable.",
+        )
+
+    monkeypatch.setattr(backend_main, "save_upload", fake_save_upload)
+    monkeypatch.setattr(backend_main, "call_patchcore_inference", unavailable)
+
+    response = client.post(
+        "/api/inspections/upload",
+        files={"file": ("bottle.png", _png_fixture(), "image/png")},
+    )
+
+    assert response.status_code == 503
+
+
+def test_live_frame_requires_manual_roi_before_saving_or_inference(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    upload_root = tmp_path / "uploads"
+    monkeypatch.setattr(backend_main, "UPLOAD_ROOT", upload_root)
+
+    def should_not_run(*_args, **_kwargs):
+        raise AssertionError("A live frame without a selected ROI must be rejected.")
+
+    monkeypatch.setattr(backend_main, "save_upload", should_not_run)
+    monkeypatch.setattr(backend_main, "call_patchcore_inference", should_not_run)
+
+    response = client.post(
+        "/api/live-inspections/frame",
+        files={"file": ("live-frame.jpg", _png_fixture(), "image/jpeg")},
+    )
+
+    assert response.status_code == 422
+    assert "select the full bottle region" in response.json()["detail"]
+    assert not upload_root.exists()
+
+
+def test_live_frame_returns_images_without_creating_inspection_records(
+    client: TestClient,
+    database: InMemoryDB,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    monkeypatch.setattr(backend_main, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(
+        backend_main,
+        "UPLOAD_ROOT",
+        tmp_path / "data" / "mvtec" / "bottle" / "inspections",
+    )
+    monkeypatch.setattr(
+        backend_main,
+        "HEATMAP_ROOT",
+        tmp_path / "demo_data" / "heatmaps",
+    )
+    before = (
+        len(database.list_inspections()),
+        len(database.list_tickets()),
+        len(database.list_reviews()),
+        len(database.list_log()),
+    )
+
+    async def fake_save_upload(_upload, inspection_id):
+        source_folder = backend_main.UPLOAD_ROOT / inspection_id
+        source_folder.mkdir(parents=True)
+        source = source_folder / "original.jpg"
+        source.write_bytes(_png_fixture())
+        return source
+
+    def fake_inference(
+        image_path,
+        inspection_id,
+        *,
+        roi_bbox,
+        read_timeout_seconds,
+    ):
+        assert image_path.is_file()
+        assert roi_bbox == {"x1": 0.1, "y1": 0.2, "x2": 0.8, "y2": 0.9}
+        assert read_timeout_seconds == backend_main.LIVE_INFERENCE_READ_TIMEOUT_SECONDS
+        output_folder = backend_main.HEATMAP_ROOT / "inspections" / inspection_id
+        output_folder.mkdir(parents=True)
+        heatmap = output_folder / "heatmap.png"
+        overlay = output_folder / "overlay.png"
+        roi = output_folder / "roi.png"
+        heatmap.write_bytes(_png_fixture())
+        overlay.write_bytes(_png_fixture())
+        roi.write_bytes(_png_fixture())
+        return {
+            "roi_status": "detected",
+            "roi_bbox": {"x1": 0, "y1": 0, "x2": 1, "y2": 1},
+            "roi_source": "manual",
+            "frame_size": {"width": 1, "height": 1},
+            "anomaly_score": 0.83,
+            "predicted_label": True,
+            "decision": "defect",
+            "heatmap_path": heatmap.relative_to(tmp_path).as_posix(),
+            "overlay_path": overlay.relative_to(tmp_path).as_posix(),
+            "roi_path": roi.relative_to(tmp_path).as_posix(),
+            "_processing_time_seconds": 0.42,
+        }
+
+    monkeypatch.setattr(backend_main, "save_upload", fake_save_upload)
+    monkeypatch.setattr(backend_main, "call_patchcore_inference", fake_inference)
+
+    response = client.post(
+        "/api/live-inspections/frame",
+        files={"file": ("live-frame.jpg", _png_fixture(), "image/jpeg")},
+        data={"roi_bbox": '{"x1":0.1,"y1":0.2,"x2":0.8,"y2":0.9}'},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["anomaly_score"] == 0.83
+    assert body["predicted_label"] is True
+    assert body["decision"] == "defect"
+    assert body["processing_time_seconds"] == 0.42
+    assert b64decode(body["heatmap_data_url"].split(",", 1)[1]) == _png_fixture()
+    assert b64decode(body["overlay_data_url"].split(",", 1)[1]) == _png_fixture()
+    assert b64decode(body["roi_data_url"].split(",", 1)[1]) == _png_fixture()
+    assert body["roi_bbox"] == {"x1": 0, "y1": 0, "x2": 1, "y2": 1}
+    assert body["roi_source"] == "manual"
+    assert before == (
+        len(database.list_inspections()),
+        len(database.list_tickets()),
+        len(database.list_reviews()),
+        len(database.list_log()),
+    )
+    assert list(backend_main.UPLOAD_ROOT.iterdir()) == []
+    assert list((backend_main.HEATMAP_ROOT / "inspections").iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "roi_status",
+    ["no_bottle", "multiple_bottles"],
+)
+def test_live_frame_reports_roi_rejection_without_stopping_as_http_error(
+    client: TestClient,
+    database: InMemoryDB,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+    roi_status: str,
+) -> None:
+    upload_root = tmp_path / "uploads"
+    monkeypatch.setattr(inference_upload, "UPLOAD_ROOT", upload_root)
+    monkeypatch.setattr(backend_main, "UPLOAD_ROOT", upload_root)
+    monkeypatch.setattr(backend_main, "HEATMAP_ROOT", tmp_path / "heatmaps")
+    before = len(database.list_inspections())
+
+    async def fake_save_upload(_upload, inspection_id):
+        frame_root = upload_root / inspection_id
+        frame_root.mkdir(parents=True)
+        frame = frame_root / "original.jpg"
+        frame.write_bytes(_png_fixture())
+        return frame
+
+    monkeypatch.setattr(backend_main, "save_upload", fake_save_upload)
+    monkeypatch.setattr(
+        backend_main,
+        "call_patchcore_inference",
+        lambda *_args, **_kwargs: {
+            "roi_status": roi_status,
+            "roi_candidates": [],
+        },
+    )
+
+    response = client.post(
+        "/api/live-inspections/frame",
+        files={"file": ("live-frame.jpg", _png_fixture(), "image/jpeg")},
+        data={"roi_bbox": '{"x1":0.1,"y1":0.2,"x2":0.8,"y2":0.9}'},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["roi_status"] == roi_status
+    assert response.json()["roi_candidates"] == []
+    assert len(database.list_inspections()) == before
+    assert list(upload_root.iterdir()) == []
+
+
+def test_uploaded_image_with_no_bottle_is_rejected_and_cleaned(
+    client: TestClient,
+    database: InMemoryDB,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    upload_root = tmp_path / "uploads"
+    monkeypatch.setattr(inference_upload, "UPLOAD_ROOT", upload_root)
+
+    async def fake_save_upload(_upload, inspection_id):
+        frame_root = upload_root / inspection_id
+        frame_root.mkdir(parents=True)
+        frame = frame_root / "original.png"
+        frame.write_bytes(_png_fixture())
+        return frame
+
+    monkeypatch.setattr(backend_main, "save_upload", fake_save_upload)
+    monkeypatch.setattr(
+        backend_main,
+        "call_patchcore_inference",
+        lambda *_args, **_kwargs: {
+            "roi_status": "no_bottle",
+            "roi_candidates": [],
+        },
+    )
+    before = len(database.list_inspections())
+
+    response = client.post(
+        "/api/inspections/upload",
+        files={"file": ("frame.png", _png_fixture(), "image/png")},
+    )
+
+    assert response.status_code == 422
+    assert "No safe ROI" in response.json()["detail"]
+    assert len(database.list_inspections()) == before
+    assert list(upload_root.iterdir()) == []
+
+
+def test_live_frame_rejects_unsupported_image_before_inference(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    upload_root = tmp_path / "uploads"
+    monkeypatch.setattr(inference_upload, "UPLOAD_ROOT", upload_root)
+    monkeypatch.setattr(backend_main, "UPLOAD_ROOT", upload_root)
+    monkeypatch.setattr(backend_main, "HEATMAP_ROOT", tmp_path / "heatmaps")
+
+    def inference_should_not_run(*_args, **_kwargs):
+        raise AssertionError("Invalid live frame must not reach PatchCore.")
+
+    monkeypatch.setattr(
+        backend_main,
+        "call_patchcore_inference",
+        inference_should_not_run,
+    )
+
+    response = client.post(
+        "/api/live-inspections/frame",
+        files={"file": ("frame.gif", b"GIF89a", "image/gif")},
+        data={"roi_bbox": '{"x1":0.1,"y1":0.2,"x2":0.8,"y2":0.9}'},
+    )
+
+    assert response.status_code == 415
+    assert not upload_root.exists()
+
+
+def test_live_frame_rejects_visualization_path_escape_and_cleans_upload(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    project_root = tmp_path / "project"
+    upload_root = project_root / "data" / "mvtec" / "bottle" / "inspections"
+    heatmap_root = project_root / "demo_data" / "heatmaps"
+    outside_image = tmp_path / "outside.png"
+    outside_image.write_bytes(_png_fixture())
+    monkeypatch.setattr(backend_main, "PROJECT_ROOT", project_root)
+    monkeypatch.setattr(backend_main, "UPLOAD_ROOT", upload_root)
+    monkeypatch.setattr(backend_main, "HEATMAP_ROOT", heatmap_root)
+
+    async def fake_save_upload(_upload, inspection_id):
+        source_folder = upload_root / inspection_id
+        source_folder.mkdir(parents=True)
+        source = source_folder / "original.jpg"
+        source.write_bytes(_png_fixture())
+        return source
+
+    def fake_inference(_image_path, inspection_id, **_kwargs):
+        output_folder = heatmap_root / "inspections" / inspection_id
+        output_folder.mkdir(parents=True)
+        overlay = output_folder / "overlay.png"
+        overlay.write_bytes(_png_fixture())
+        return {
+            "anomaly_score": 0.5,
+            "predicted_label": False,
+            "decision": "normal",
+            "heatmap_path": str(outside_image),
+            "overlay_path": overlay.relative_to(project_root).as_posix(),
+            "_processing_time_seconds": 0.1,
+        }
+
+    monkeypatch.setattr(backend_main, "save_upload", fake_save_upload)
+    monkeypatch.setattr(backend_main, "call_patchcore_inference", fake_inference)
+
+    response = client.post(
+        "/api/live-inspections/frame",
+        files={"file": ("live-frame.jpg", _png_fixture(), "image/jpeg")},
+        data={"roi_bbox": '{"x1":0.1,"y1":0.2,"x2":0.8,"y2":0.9}'},
+    )
+
+    assert response.status_code == 502
+    assert outside_image.read_bytes() == _png_fixture()
+    assert list(upload_root.iterdir()) == []
+    assert list((heatmap_root / "inspections").iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    ("offline_value", "expected_offline"),
+    [(None, False), ("1", True)],
+)
+def test_health_does_not_initialize_database(
+    monkeypatch: pytest.MonkeyPatch,
+    offline_value: str | None,
+    expected_offline: bool,
+) -> None:
+    def fail_if_called(*_args, **_kwargs):
+        raise AssertionError("Health must not initialize the database.")
+
+    monkeypatch.setattr(backend_main, "_get_database", fail_if_called)
+    monkeypatch.setattr(backend_main, "_seed_offline_database", fail_if_called)
+    if offline_value is None:
+        monkeypatch.delenv("DASHBOARD_OFFLINE", raising=False)
+    else:
+        monkeypatch.setenv("DASHBOARD_OFFLINE", offline_value)
+
+    client = TestClient(create_app())
+    response = client.get("/api/health")
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok", "offline": expected_offline}
 
 
 def test_inspections_list_filter_detail_and_pagination(client: TestClient) -> None:
@@ -193,6 +627,39 @@ def test_inspections_list_filter_detail_and_pagination(client: TestClient) -> No
     assert len(detail.json()["tickets"]) == 1
     assert [row["step"] for row in detail.json()["decision_log"]] == ["classify", "ticket"]
     assert client.get("/api/inspections/9999").status_code == 404
+
+
+def test_roi_image_is_available_for_saved_inspections(
+    client: TestClient,
+    database: InMemoryDB,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    monkeypatch.setattr(backend_main, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(
+        backend_main,
+        "HEATMAP_ROOT",
+        tmp_path / "demo_data" / "heatmaps",
+    )
+    inspection = database.upsert_inspection(
+        {
+            "image_path": "bottle/test/good/roi-route.png",
+            "heatmap_path": "demo_data/heatmaps/inspections/roi-route/heatmap.png",
+            "score": 0.1,
+            "decision": "normal",
+        }
+    )
+    roi_path = backend_main.HEATMAP_ROOT / "inspections" / "roi-route" / "roi.png"
+    roi_path.parent.mkdir(parents=True)
+    roi_path.write_bytes(_png_fixture())
+
+    detail = client.get(f"/api/inspections/{inspection['id']}")
+    response = client.get(f"/api/images/roi/{inspection['id']}")
+
+    assert detail.status_code == 200
+    assert detail.json()["roi_available"] is True
+    assert response.status_code == 200
+    assert response.content == _png_fixture()
 
 
 def test_ticket_filters_and_status_update(client: TestClient) -> None:

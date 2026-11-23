@@ -9,7 +9,7 @@ TRAIN_GOOD = DATA_ROOT / "train" / "good"
 TEST_ROOT = DATA_ROOT / "test"
 INDEX_DIR = PROJECT_ROOT / "results" / "index"
 OUTPUT_DIR = PROJECT_ROOT / "results" / "output"
-THRESHOLDS_PATH = OUTPUT_DIR / "thresholds.json"
+THRESHOLDS_PATH = PROJECT_ROOT / "demo_data" / "thresholds.json"
 
 IMAGE_SIZE = 224
 MODEL_NAME = "facebook/dinov2-small"

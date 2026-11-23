@@ -42,6 +42,7 @@ class AgentState(TypedDict, total=False):
     ticket_created: bool
     review_created: bool
     log_error: str
+    use_llm: bool
 
 
 def _error_text(error: Exception) -> str:
@@ -117,7 +118,7 @@ def _classify(state: AgentState) -> dict[str, Any]:
     )
     rule_defect_type = result["defect_type"]
     classified = {**result, "rule_defect_type": rule_defect_type}
-    if result["confidence"] == "low":
+    if result["confidence"] == "low" or not state.get("use_llm", True):
         return {**classified, "stage": "classify_defect"}
 
     try:
@@ -299,14 +300,29 @@ def build_graph():
 _GRAPH = build_graph()
 
 
-def run_detection(db: Any, detection: dict[str, str]) -> AgentState:
+def run_detection(
+    db: Any,
+    detection: dict[str, str],
+    *,
+    use_llm: bool = True,
+) -> AgentState:
     """Run one detector CSV row through the workflow."""
     image_path = detection["image_path"]
     heatmap_path = detection["heatmap_path"]
-    local_heatmap = Path(__file__).resolve().parents[1] / "demo_data" / "heatmaps"
+    project_root = Path(__file__).resolve().parents[1]
+    normalized_heatmap = heatmap_path.replace("\\", "/")
+    if Path(normalized_heatmap).is_absolute():
+        local_heatmap_file = Path(normalized_heatmap)
+    elif normalized_heatmap.startswith("demo_data/"):
+        local_heatmap_file = project_root / normalized_heatmap
+    elif normalized_heatmap.startswith("heatmaps/"):
+        local_heatmap_file = project_root / "demo_data" / normalized_heatmap
+    else:
+        local_heatmap_file = project_root / "demo_data" / "heatmaps" / Path(normalized_heatmap)
     state: AgentState = {
         "db": db,
         "detection": detection,
-        "heatmap_file": str(local_heatmap / Path(heatmap_path)),
+        "heatmap_file": str(local_heatmap_file),
+        "use_llm": use_llm,
     }
     return _GRAPH.invoke(state)

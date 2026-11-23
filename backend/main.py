@@ -3,28 +3,44 @@
 import csv
 import html
 import json
+import logging
+import math
 import mimetypes
 import os
+import shutil
+import time
+from datetime import datetime, timezone
 from base64 import b64encode
 from pathlib import Path
 from typing import Any, Literal
+from uuid import uuid4
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
 
 from agent.db import InMemoryDB, SupabaseDB, SupabaseError
 from agent.graph import run_detection
 from agent.run_agent import _clean_path
 from agent.tools import classify_defect, create_ticket, fetch_procedure, log_decision
+from backend.inference_upload import (
+    UPLOAD_ROOT,
+    call_patchcore_inference,
+    save_upload,
+)
 
+logger = logging.getLogger(__name__)
+logger.setLevel(logging.INFO)
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DEMO_ROOT = PROJECT_ROOT / "demo_data"
 DATA_ROOT = PROJECT_ROOT / "data" / "mvtec"
 HEATMAP_ROOT = DEMO_ROOT / "heatmaps"
 THRESHOLDS_PATH = DEMO_ROOT / "thresholds.json"
 FRONTEND_DIST = PROJECT_ROOT / "frontend" / "dist"
+LIVE_INFERENCE_READ_TIMEOUT_SECONDS = 45
+MAX_LIVE_VISUALIZATION_BYTES = 8 * 1024 * 1024
 
 
 class TicketStatusUpdate(BaseModel):
@@ -40,8 +56,11 @@ class ReviewResolution(BaseModel):
     notes: str = Field(default="", max_length=4000)
 
 
-def _seed_offline_database() -> InMemoryDB:
+def _seed_offline_database(inspection_id: str | None = None) -> InMemoryDB:
     """Replay the existing demo CSV through the agent into memory."""
+    started = time.perf_counter()
+    log_id = inspection_id or "-"
+    logger.info("inspection_id=%s stage=offline_seed_started", log_id)
     database = InMemoryDB()
     csv_path = DEMO_ROOT / "detections.csv"
     if not csv_path.is_file():
@@ -59,7 +78,13 @@ def _seed_offline_database() -> InMemoryDB:
                 "decision": row["decision"].strip().lower(),
                 "timestamp": row.get("timestamp", ""),
             }
-            run_detection(database, detection)
+            run_detection(database, detection, use_llm=False)
+    logger.info(
+        "inspection_id=%s stage=offline_seed_completed rows=%d elapsed_seconds=%.3f",
+        log_id,
+        len(database.inspections),
+        time.perf_counter() - started,
+    )
     return database
 
 
@@ -68,7 +93,9 @@ def _get_database(request: Request) -> Any:
     database = request.app.state.database
     if database is None:
         if os.getenv("DASHBOARD_OFFLINE", "").strip() == "1":
-            database = _seed_offline_database()
+            database = _seed_offline_database(
+                getattr(request.state, "inspection_id", None)
+            )
         else:
             database = SupabaseDB()
         request.app.state.database = database
@@ -91,6 +118,39 @@ def _find_review(database: Any, review_id: Any) -> dict[str, Any]:
         if _same_id(row.get("id"), review_id):
             return row
     raise HTTPException(status_code=404, detail="Review was not found.")
+
+
+def _parse_roi_bbox(value: str | None, *, required: bool = False) -> dict[str, float] | None:
+    """Validate a normalized ROI sent by the browser."""
+    if value is None:
+        if required:
+            raise HTTPException(
+                status_code=422,
+                detail="Capture a frame and select the full bottle region first.",
+            )
+        return None
+    try:
+        bbox = json.loads(value)
+    except (TypeError, json.JSONDecodeError):
+        raise HTTPException(status_code=422, detail="ROI selection is invalid.") from None
+    if not isinstance(bbox, dict) or set(bbox) != {"x1", "y1", "x2", "y2"}:
+        raise HTTPException(status_code=422, detail="ROI selection is invalid.")
+
+    coordinates: dict[str, float] = {}
+    for key in ("x1", "y1", "x2", "y2"):
+        raw_value = bbox[key]
+        if isinstance(raw_value, bool):
+            raise HTTPException(status_code=422, detail="ROI selection is invalid.")
+        try:
+            coordinate = float(raw_value)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=422, detail="ROI selection is invalid.") from None
+        if not math.isfinite(coordinate) or not 0 <= coordinate <= 1:
+            raise HTTPException(status_code=422, detail="ROI selection is invalid.")
+        coordinates[key] = coordinate
+    if coordinates["x2"] <= coordinates["x1"] or coordinates["y2"] <= coordinates["y1"]:
+        raise HTTPException(status_code=422, detail="ROI selection must have positive area.")
+    return coordinates
 
 
 def _find_ticket(database: Any, ticket_id: Any) -> dict[str, Any]:
@@ -159,6 +219,16 @@ def _heatmap_path(inspection: dict[str, Any]) -> Path:
     )
 
 
+def _overlay_path(inspection: dict[str, Any]) -> Path:
+    heatmap_path = _heatmap_path(inspection)
+    return heatmap_path.with_name("overlay.png")
+
+
+def _roi_path(inspection: dict[str, Any]) -> Path:
+    heatmap_path = _heatmap_path(inspection)
+    return heatmap_path.with_name("roi.png")
+
+
 def _read_thresholds() -> dict[str, float]:
     try:
         with THRESHOLDS_PATH.open(encoding="utf-8") as file:
@@ -169,6 +239,57 @@ def _read_thresholds() -> dict[str, float]:
         }
     except (OSError, ValueError, KeyError, TypeError):
         raise HTTPException(status_code=503, detail="Detector thresholds are unavailable.") from None
+
+
+def _live_visualization_data_url(
+    asset_path: str,
+    inspection_id: str,
+    expected_name: str,
+) -> str:
+    """Encode only a generated image inside this frame's temporary folder."""
+    candidate = Path(asset_path)
+    if not candidate.is_absolute():
+        candidate = PROJECT_ROOT / candidate
+    candidate = candidate.resolve()
+    expected_root = (HEATMAP_ROOT / "inspections" / inspection_id).resolve()
+    try:
+        relative = candidate.relative_to(expected_root)
+    except ValueError:
+        raise HTTPException(
+            status_code=502,
+            detail="Inference returned an invalid visualization path.",
+        ) from None
+    if relative.parts != (expected_name,) or not candidate.is_file():
+        raise HTTPException(
+            status_code=502,
+            detail="Inference visualization was not found.",
+        )
+    if candidate.stat().st_size > MAX_LIVE_VISUALIZATION_BYTES:
+        raise HTTPException(
+            status_code=502,
+            detail="Inference visualization exceeded the response size limit.",
+        )
+    content_type = mimetypes.guess_type(candidate.name)[0]
+    if content_type not in {"image/png", "image/jpeg"}:
+        raise HTTPException(
+            status_code=502,
+            detail="Inference returned an unsupported visualization format.",
+        )
+    encoded = b64encode(candidate.read_bytes()).decode("ascii")
+    return f"data:{content_type};base64,{encoded}"
+
+
+def _cleanup_live_frame(inspection_id: str) -> None:
+    """Remove only the uniquely named upload and visualization folders for a frame."""
+    if not inspection_id.startswith("live_") or not inspection_id[5:].isalnum():
+        raise ValueError("Invalid live frame identifier.")
+    for root in (UPLOAD_ROOT, HEATMAP_ROOT / "inspections"):
+        base = root.resolve()
+        temporary = (base / inspection_id).resolve()
+        if temporary.parent != base or temporary.name != inspection_id:
+            raise ValueError("Live frame cleanup path escaped its storage folder.")
+        if temporary.is_dir():
+            shutil.rmtree(temporary)
 
 
 def _report_data(database: Any, ticket_id: Any) -> dict[str, Any]:
@@ -238,6 +359,26 @@ def create_app(database: Any = None) -> FastAPI:
     """Create the API and optionally inject an in-memory database for tests."""
     application = FastAPI(title="InspectAI Dashboard API", version="1.0")
     application.state.database = database
+
+    @application.middleware("http")
+    async def upload_request_context(request: Request, call_next):
+        if (
+            request.method == "POST"
+            and request.url.path == "/api/inspections/upload"
+        ):
+            request.state.inspection_id = uuid4().hex
+            logger.info(
+                "inspection_id=%s stage=request_received",
+                request.state.inspection_id,
+            )
+            response = await call_next(request)
+            logger.info(
+                "inspection_id=%s stage=request_completed status=%d",
+                request.state.inspection_id,
+                response.status_code,
+            )
+            return response
+        return await call_next(request)
     application.add_middleware(
         CORSMiddleware,
         allow_origins=["http://localhost:5173"],
@@ -262,8 +403,11 @@ def create_app(database: Any = None) -> FastAPI:
         )
 
     @application.get("/api/health")
-    def health(db: Any = Depends(_get_database)):
-        return {"status": "ok", "offline": isinstance(db, InMemoryDB)}
+    def health():
+        return {
+            "status": "ok",
+            "offline": os.getenv("DASHBOARD_OFFLINE", "").strip() == "1",
+        }
 
     @application.get("/api/overview")
     def overview(db: Any = Depends(_get_database)):
@@ -304,6 +448,204 @@ def create_app(database: Any = None) -> FastAPI:
         rows.sort(key=lambda row: (str(row.get("created_at", "")), str(row.get("id", ""))))
         return {"items": rows[offset : offset + limit], "total": len(rows)}
 
+    @application.post("/api/inspections/upload")
+    async def upload_inspection(
+        request: Request,
+        file: UploadFile = File(...),
+        roi_bbox: str | None = Form(default=None),
+        db: Any = Depends(_get_database),
+    ):
+        normalized_roi = _parse_roi_bbox(roi_bbox)
+        inspection_id = getattr(request.state, "inspection_id", None) or uuid4().hex
+        timestamp = datetime.now(timezone.utc).isoformat()
+        logger.info("inspection_id=%s stage=upload_validation_started", inspection_id)
+        try:
+            original_path = await save_upload(file, inspection_id)
+            logger.info("inspection_id=%s stage=upload_saved", inspection_id)
+            inference = await run_in_threadpool(
+                call_patchcore_inference,
+                original_path,
+                inspection_id,
+                roi_bbox=normalized_roi,
+            )
+            if inference.get("roi_status", "detected") != "detected":
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        "No safe ROI was found. Use a bright plain background or select the bottle manually."
+                        if inference["roi_status"] == "no_bottle"
+                        else "Multiple foreground objects were detected; select the bottle manually."
+                    ),
+                )
+            logger.info(
+                "inspection_id=%s stage=inference_completed decision=%s cuda=%s",
+                inspection_id,
+                inference["decision"],
+                inference.get("cuda", "unknown"),
+            )
+        except HTTPException as error:
+            logger.warning(
+                "inspection_id=%s stage=upload_or_inference_failed status=%d",
+                inspection_id,
+                error.status_code,
+            )
+            inspection_root = original_path.parent if "original_path" in locals() else None
+            if inspection_root is not None:
+                for file_path in inspection_root.iterdir():
+                    if file_path.is_file():
+                        file_path.unlink(missing_ok=True)
+                inspection_root.rmdir()
+            raise
+
+        try:
+            original_relative = original_path.resolve().relative_to(DATA_ROOT.resolve()).as_posix()
+            heatmap_relative = (
+                Path(inference["heatmap_path"]).resolve().relative_to(PROJECT_ROOT)
+                .as_posix()
+            )
+        except ValueError:
+            raise HTTPException(
+                status_code=502,
+                detail="Inference returned an invalid asset path.",
+            ) from None
+
+        detection = {
+            "image_path": original_relative,
+            "heatmap_path": heatmap_relative,
+            "score": str(inference["anomaly_score"]),
+            "decision": inference["decision"],
+            "timestamp": timestamp,
+        }
+        logger.info("inspection_id=%s stage=agent_started", inspection_id)
+        agent_started = time.perf_counter()
+        try:
+            agent_state = await run_in_threadpool(run_detection, db, detection)
+        except Exception as error:
+            logger.error(
+                "inspection_id=%s stage=agent_failed error_type=%s",
+                inspection_id,
+                type(error).__name__,
+            )
+            raise
+        logger.info(
+            "inspection_id=%s stage=agent_completed elapsed_seconds=%.3f",
+            inspection_id,
+            time.perf_counter() - agent_started,
+        )
+
+        return {
+            "inspection_id": agent_state.get("inspection_id", inspection_id),
+            "filename": Path(file.filename or "uploaded-image").name,
+            "timestamp": timestamp,
+            "model_name": inference.get("model_name", "Anomalib PatchCore"),
+            "model_version": inference.get("model_version", "Patchcore/MVTecAD/bottle/v0"),
+            "checkpoint_id": inference.get("checkpoint_id", "model.ckpt"),
+            "anomaly_score": inference["anomaly_score"],
+            "predicted_label": inference["predicted_label"],
+            "decision": inference["decision"],
+            "decision_source": inference.get(
+                "decision_source",
+                "checkpoint_predicted_label",
+            ),
+            "checkpoint_image_threshold": inference.get("checkpoint_image_threshold"),
+            "threshold_usage": inference.get(
+                "threshold_usage",
+                "not_used_for_decision",
+            ),
+            "original_url": f"/api/images/original/{agent_state.get('inspection_id', inspection_id)}",
+            "heatmap_url": f"/api/images/heatmap/{agent_state.get('inspection_id', inspection_id)}",
+            "overlay_url": f"/api/images/overlay/{agent_state.get('inspection_id', inspection_id)}",
+            "roi_url": f"/api/images/roi/{agent_state.get('inspection_id', inspection_id)}",
+            "roi_bbox": inference.get("roi_bbox"),
+            "roi_source": inference.get("roi_source"),
+            "processing_time_seconds": inference["_processing_time_seconds"],
+            "status": "completed",
+            "agent_status": "error" if agent_state.get("error") else "completed",
+            "error": agent_state.get("error") or None,
+        }
+
+    @application.post("/api/live-inspections/frame")
+    async def inspect_live_frame(
+        file: UploadFile = File(...),
+        roi_bbox: str | None = Form(default=None),
+    ):
+        normalized_roi = _parse_roi_bbox(roi_bbox, required=True)
+        inspection_id = f"live_{uuid4().hex}"
+        started = time.perf_counter()
+        logger.info("inspection_id=%s stage=live_frame_received", inspection_id)
+        try:
+            original_path = await save_upload(file, inspection_id)
+            logger.info("inspection_id=%s stage=live_frame_saved", inspection_id)
+            inference = await run_in_threadpool(
+                call_patchcore_inference,
+                original_path,
+                inspection_id,
+                roi_bbox=normalized_roi,
+                read_timeout_seconds=LIVE_INFERENCE_READ_TIMEOUT_SECONDS,
+            )
+            if inference.get("roi_status", "detected") != "detected":
+                return {
+                    "roi_status": inference["roi_status"],
+                    "roi_candidates": inference.get("roi_candidates", []),
+                }
+            heatmap_data_url = await run_in_threadpool(
+                _live_visualization_data_url,
+                inference["heatmap_path"],
+                inspection_id,
+                "heatmap.png",
+            )
+            overlay_data_url = await run_in_threadpool(
+                _live_visualization_data_url,
+                inference["overlay_path"],
+                inspection_id,
+                "overlay.png",
+            )
+            roi_data_url = await run_in_threadpool(
+                _live_visualization_data_url,
+                inference["roi_path"],
+                inspection_id,
+                "roi.png",
+            )
+            result = {
+                "roi_status": "detected",
+                "roi_bbox": inference["roi_bbox"],
+                "roi_source": inference.get("roi_source", "manual"),
+                "frame_size": inference["frame_size"],
+                "roi_data_url": roi_data_url,
+                "anomaly_score": inference["anomaly_score"],
+                "predicted_label": inference["predicted_label"],
+                "decision": inference["decision"],
+                "processing_time_seconds": inference["_processing_time_seconds"],
+                "heatmap_data_url": heatmap_data_url,
+                "overlay_data_url": overlay_data_url,
+            }
+            logger.info(
+                "inspection_id=%s stage=live_frame_completed decision=%s elapsed_seconds=%.3f",
+                inspection_id,
+                inference["decision"],
+                time.perf_counter() - started,
+            )
+            return result
+        except HTTPException as error:
+            logger.warning(
+                "inspection_id=%s stage=live_frame_failed status=%d",
+                inspection_id,
+                error.status_code,
+            )
+            raise
+        except Exception as error:
+            logger.error(
+                "inspection_id=%s stage=live_frame_failed error_type=%s",
+                inspection_id,
+                type(error).__name__,
+            )
+            raise HTTPException(
+                status_code=500,
+                detail="Live frame inspection could not be completed.",
+            ) from None
+        finally:
+            await run_in_threadpool(_cleanup_live_frame, inspection_id)
+
     @application.get("/api/inspections/{inspection_id}")
     def inspection_detail(inspection_id: str, db: Any = Depends(_get_database)):
         row = _find_inspection(db, inspection_id)
@@ -318,6 +660,7 @@ def create_app(database: Any = None) -> FastAPI:
             "tickets": tickets,
             "reviews": reviews,
             "decision_log": logs,
+            "roi_available": _roi_path(row).is_file(),
         }
 
     @application.get("/api/tickets")
@@ -420,6 +763,24 @@ def create_app(database: Any = None) -> FastAPI:
     @application.get("/api/images/heatmap/{inspection_id}")
     def heatmap_image(inspection_id: str, db: Any = Depends(_get_database)):
         return _image_response(inspection_id, True, db)
+
+    @application.get("/api/images/overlay/{inspection_id}")
+    def overlay_image(inspection_id: str, db: Any = Depends(_get_database)):
+        row = _find_inspection(db, inspection_id)
+        path = _overlay_path(row)
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail="Overlay image file was not found.")
+        media_type = mimetypes.guess_type(path.name)[0] or "image/png"
+        return FileResponse(path, media_type=media_type)
+
+    @application.get("/api/images/roi/{inspection_id}")
+    def roi_image(inspection_id: str, db: Any = Depends(_get_database)):
+        row = _find_inspection(db, inspection_id)
+        path = _roi_path(row)
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail="Bottle ROI image was not found.")
+        media_type = mimetypes.guess_type(path.name)[0] or "image/png"
+        return FileResponse(path, media_type=media_type)
 
     if FRONTEND_DIST.is_dir():
         @application.get("/", include_in_schema=False)

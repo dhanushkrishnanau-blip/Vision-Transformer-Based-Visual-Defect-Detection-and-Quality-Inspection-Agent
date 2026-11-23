@@ -11,3 +11,6 @@ __pycache__/
 .vscode/
 frontend/node_modules/
 frontend/dist/
+
+# Transient inspection artifacts generated during real runs
+demo_data/heatmaps/inspections/
