@@ -28,7 +28,7 @@ def _heatmap_hot_fraction(path: str | Path | None) -> float | None:
             pixels = list(
                 image.get_flattened_data()
                 if hasattr(image, "get_flattened_data")
-                else image.getdata()
+                else image.getdata()  # type: ignore[attr-defined]
             )
     except (OSError, ValueError):
         return None
