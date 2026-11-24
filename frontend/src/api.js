@@ -51,7 +51,7 @@ export const uploadInspection = (file, roiBBox = null) => {
 export const inspectLiveFrame = (file, signal, roiBBox) => {
   const body = new FormData()
   body.append('file', file, 'live-frame.jpg')
-  body.append('roi_bbox', JSON.stringify(roiBBox))
+  if (roiBBox) body.append('roi_bbox', JSON.stringify(roiBBox))
   return json('/api/live-inspections/frame', { method: 'POST', body, signal })
 }
 export const getTickets = (filters = {}) => json(`/api/tickets${queryString(filters)}`)
