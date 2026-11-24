@@ -308,16 +308,87 @@ def test_upload_returns_service_unavailable(
     assert response.status_code == 503
 
 
-def test_live_frame_requires_manual_roi_before_saving_or_inference(
+def test_live_frame_without_roi_bbox_reaches_patchcore_for_auto_detection(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path,
 ) -> None:
+    """Omitting roi_bbox triggers YOLO auto-detection — inference must be called."""
+    monkeypatch.setattr(backend_main, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(
+        backend_main,
+        "UPLOAD_ROOT",
+        tmp_path / "data" / "mvtec" / "bottle" / "inspections",
+    )
+    monkeypatch.setattr(
+        backend_main,
+        "HEATMAP_ROOT",
+        tmp_path / "demo_data" / "heatmaps",
+    )
+    received_roi: list = []
+
+    async def fake_save_upload(_upload, inspection_id):
+        source_folder = backend_main.UPLOAD_ROOT / inspection_id
+        source_folder.mkdir(parents=True)
+        source = source_folder / "original.jpg"
+        source.write_bytes(_png_fixture())
+        return source
+
+    def fake_inference(image_path, inspection_id, *, roi_bbox, read_timeout_seconds):
+        received_roi.append(roi_bbox)
+        output_folder = backend_main.HEATMAP_ROOT / "inspections" / inspection_id
+        output_folder.mkdir(parents=True)
+        for name in ("heatmap.png", "overlay.png", "roi.png"):
+            (output_folder / name).write_bytes(_png_fixture())
+        return {
+            "roi_status": "detected",
+            "roi_bbox": {"x1": 50, "y1": 50, "x2": 850, "y2": 850},
+            "roi_source": "yolo_detection",
+            "roi_confidence": 0.87,
+            "frame_size": {"width": 900, "height": 900},
+            "anomaly_score": 0.21,
+            "predicted_label": False,
+            "decision": "normal",
+            "heatmap_path": str(
+                backend_main.HEATMAP_ROOT / "inspections" / inspection_id / "heatmap.png"
+            ),
+            "overlay_path": str(
+                backend_main.HEATMAP_ROOT / "inspections" / inspection_id / "overlay.png"
+            ),
+            "roi_path": str(
+                backend_main.HEATMAP_ROOT / "inspections" / inspection_id / "roi.png"
+            ),
+            "_processing_time_seconds": 0.18,
+        }
+
+    monkeypatch.setattr(backend_main, "save_upload", fake_save_upload)
+    monkeypatch.setattr(backend_main, "call_patchcore_inference", fake_inference)
+
+    response = client.post(
+        "/api/live-inspections/frame",
+        files={"file": ("live-frame.jpg", _png_fixture(), "image/jpeg")},
+        # No roi_bbox field — auto-detect mode
+    )
+
+    assert response.status_code == 200
+    assert received_roi == [None], "Auto-detect mode must pass roi_bbox=None to PatchCore"
+    body = response.json()
+    assert body["roi_source"] == "yolo_detection"
+    assert body["roi_confidence"] == pytest.approx(0.87)
+    assert body["decision"] == "normal"
+
+
+def test_live_frame_rejects_malformed_roi_bbox_json(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    """An invalid roi_bbox string must be rejected before inference."""
     upload_root = tmp_path / "uploads"
     monkeypatch.setattr(backend_main, "UPLOAD_ROOT", upload_root)
 
     def should_not_run(*_args, **_kwargs):
-        raise AssertionError("A live frame without a selected ROI must be rejected.")
+        raise AssertionError("Malformed roi_bbox must not reach PatchCore.")
 
     monkeypatch.setattr(backend_main, "save_upload", should_not_run)
     monkeypatch.setattr(backend_main, "call_patchcore_inference", should_not_run)
@@ -325,10 +396,10 @@ def test_live_frame_requires_manual_roi_before_saving_or_inference(
     response = client.post(
         "/api/live-inspections/frame",
         files={"file": ("live-frame.jpg", _png_fixture(), "image/jpeg")},
+        data={"roi_bbox": "not-valid-json"},
     )
 
     assert response.status_code == 422
-    assert "select the full bottle region" in response.json()["detail"]
     assert not upload_root.exists()
 
 

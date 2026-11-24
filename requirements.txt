@@ -2,6 +2,7 @@ anomalib
 torch
 torchvision
 faiss-cpu
+ultralytics
 streamlit
 langgraph
 chromadb

@@ -13,12 +13,14 @@ class BottleROI:
 
     bbox: tuple[int, int, int, int]
     source: str
+    confidence: float | None = None
 
     def as_dict(self) -> dict[str, Any]:
         x1, y1, x2, y2 = self.bbox
         return {
             "bbox": {"x1": x1, "y1": y1, "x2": x2, "y2": y2},
             "source": self.source,
+            "confidence": self.confidence,
         }
 
 

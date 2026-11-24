@@ -1,8 +1,11 @@
 """Reusable PatchCore checkpoint inference for the bottle inspection service."""
 
+import logging
 import tempfile
 from pathlib import Path
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 import cv2
 import numpy as np
@@ -155,6 +158,49 @@ class PatchcoreInferenceEngine:
         accelerator = "cuda" if self.device.type == "cuda" else "cpu"
         self.engine = Engine(accelerator=accelerator, devices=1)
         self.image_threshold = _checkpoint_threshold(self.model)
+        # YOLO detector: loaded lazily; "unavailable" sentinel when import fails.
+        self._yolo_detector: Any = None
+
+    def _get_yolo_detector(self) -> Any:
+        """Return a cached YOLOBottleDetector, or None if ultralytics is unavailable."""
+        if self._yolo_detector is None:
+            try:
+                from detector.yolo_detector import YOLOBottleDetector
+
+                self._yolo_detector = YOLOBottleDetector()
+                logger.info("YOLO bottle detector ready")
+            except ImportError:
+                logger.warning(
+                    "ultralytics not installed; YOLO auto-detection disabled"
+                )
+                self._yolo_detector = "unavailable"
+            except Exception as error:
+                logger.error(
+                    "YOLO detector failed to load: %s", type(error).__name__
+                )
+                self._yolo_detector = "unavailable"
+        return None if self._yolo_detector == "unavailable" else self._yolo_detector
+
+    def _auto_select_roi(self, image: Any) -> Any:
+        """YOLO detection with bright-background contour fallback.
+
+        Tries YOLO first; if no bottle is found, falls back to the existing
+        brightness-based contour segmentation.  A YOLO ``MultipleBottlesDetectedError``
+        propagates immediately — it is not retried with the contour method.
+        """
+        yolo = self._get_yolo_detector()
+        if yolo is not None:
+            from detector.yolo_detector import detect_bottle_yolo
+
+            try:
+                return detect_bottle_yolo(image, yolo)
+            except NoBottleDetectedError:
+                logger.debug(
+                    "YOLO found no bottle; trying bright-background contour fallback"
+                )
+            # MultipleBottlesDetectedError propagates — do not suppress it.
+        # Contour fallback (also reached when YOLO is unavailable).
+        return select_bottle_roi(image, None)
 
     def health(self) -> dict[str, Any]:
         return {
@@ -189,7 +235,10 @@ class PatchcoreInferenceEngine:
             rgb_original = image.convert("RGB")
 
         try:
-            roi = select_bottle_roi(rgb_original, roi_bbox)
+            if roi_bbox is not None:
+                roi = select_bottle_roi(rgb_original, roi_bbox)
+            else:
+                roi = self._auto_select_roi(rgb_original)
         except NoBottleDetectedError:
             return {"roi_status": "no_bottle", "roi_candidates": []}
         except MultipleBottlesDetectedError as error:
@@ -300,7 +349,7 @@ class PatchcoreInferenceEngine:
                 "y2": bottom,
             },
             "roi_source": roi.source,
-            "roi_confidence": None,
+            "roi_confidence": roi.confidence,
             "frame_size": {"width": image_width, "height": image_height},
             "anomaly_score": anomaly_score,
             "predicted_label": predicted_label,

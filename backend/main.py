@@ -569,7 +569,7 @@ def create_app(database: Any = None) -> FastAPI:
         file: UploadFile = File(...),
         roi_bbox: str | None = Form(default=None),
     ):
-        normalized_roi = _parse_roi_bbox(roi_bbox, required=True)
+        normalized_roi = _parse_roi_bbox(roi_bbox)
         inspection_id = f"live_{uuid4().hex}"
         started = time.perf_counter()
         logger.info("inspection_id=%s stage=live_frame_received", inspection_id)
@@ -610,6 +610,7 @@ def create_app(database: Any = None) -> FastAPI:
                 "roi_status": "detected",
                 "roi_bbox": inference["roi_bbox"],
                 "roi_source": inference.get("roi_source", "manual"),
+                "roi_confidence": inference.get("roi_confidence"),
                 "frame_size": inference["frame_size"],
                 "roi_data_url": roi_data_url,
                 "anomaly_score": inference["anomaly_score"],

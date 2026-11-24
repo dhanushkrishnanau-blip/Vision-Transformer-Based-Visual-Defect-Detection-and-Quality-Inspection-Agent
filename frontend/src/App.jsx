@@ -263,6 +263,7 @@ function LiveInspectionPage({ refresh }) {
   const [savedResult, setSavedResult] = useState(null)
   const [selectedRoi, setSelectedRoi] = useState(null)
   const [roiSelectionMode, setRoiSelectionMode] = useState(false)
+  const [autoDetect, setAutoDetect] = useState(true)
 
   useEffect(() => {
     mountedRef.current = true
@@ -383,13 +384,18 @@ function LiveInspectionPage({ refresh }) {
     try {
       const frame = await captureFrame()
       if (!inspectionActiveRef.current || controller.signal.aborted) return
-      setStatus('Sending captured frame to PatchCore…')
-      const result = await inspectLiveFrame(frame, controller.signal, selectedRoi)
+      setStatus(autoDetect ? 'Sending frame to YOLO + PatchCore…' : 'Sending captured frame to PatchCore…')
+      const roi = autoDetect ? null : selectedRoi
+      const result = await inspectLiveFrame(frame, controller.signal, roi)
       if (!mountedRef.current) return
       setLatestResult(result)
       setCameraError('')
       if (result.roi_status === 'no_bottle') {
-        setStatus('No bottle detected. Center one bottle in the camera view.')
+        setStatus(
+          autoDetect
+            ? 'No bottle detected by YOLO. Center a bottle in view or switch to Manual ROI.'
+            : 'No bottle detected. Center one bottle in the camera view.',
+        )
       } else if (result.roi_status === 'multiple_bottles') {
         setStatus('Multiple bottles detected. Show one bottle at a time.')
       } else {
@@ -419,15 +425,19 @@ function LiveInspectionPage({ refresh }) {
 
   function startInspection() {
     if (!streamRef.current || inspectionActiveRef.current || saving) return
-    if (!selectedRoi) {
-      setStatus('Capture a reference frame and select the whole bottle first.')
+    if (!autoDetect && !selectedRoi) {
+      setStatus('Manual ROI mode: capture a frame and drag around the bottle first.')
       return
     }
     setCameraError('')
     setRoiSelectionMode(false)
     inspectionActiveRef.current = true
     setInspectionActive(true)
-    setStatus('Capturing frames every 2 seconds. Busy frames are skipped.')
+    setStatus(
+      autoDetect
+        ? 'Auto-detecting bottle every 2 seconds via YOLO. Busy frames are skipped.'
+        : 'Capturing frames every 2 seconds with manual ROI. Busy frames are skipped.',
+    )
     void inspectFrame()
     timerRef.current = globalThis.setInterval(() => {
       if (!busyRef.current) void inspectFrame()
@@ -436,8 +446,8 @@ function LiveInspectionPage({ refresh }) {
 
   async function saveInspection() {
     if (saving || busyRef.current) return
-    if (!selectedRoi) {
-      setCameraError('Capture a frame and select the whole bottle before saving.')
+    if (!autoDetect && !selectedRoi) {
+      setCameraError('Manual ROI mode: capture a frame and drag around the bottle before saving.')
       return
     }
     stopInspection('Preparing inspection to save.')
@@ -447,7 +457,8 @@ function LiveInspectionPage({ refresh }) {
       const frame = streamRef.current ? await captureFrame() : latestFrameRef.current
       if (!frame) throw new Error('Start the camera or capture a frame before saving.')
       const image = new File([frame], 'live-frame.jpg', { type: 'image/jpeg' })
-      const result = await uploadInspection(image, selectedRoi)
+      const roi = autoDetect ? null : selectedRoi
+      const result = await uploadInspection(image, roi)
       if (!mountedRef.current) return
       setSavedResult(result)
       setLatestResult((current) => current || result)
@@ -473,12 +484,24 @@ function LiveInspectionPage({ refresh }) {
     }
     : selectedRoi
 
+  const detectionLabel = hasPrediction
+    ? latestResult.roi_source === 'yolo_detection'
+      ? `YOLO auto-detect${latestResult.roi_confidence != null ? ` (${(latestResult.roi_confidence * 100).toFixed(0)}% conf)` : ''}`
+      : latestResult.roi_source === 'manual'
+        ? 'Manual ROI'
+        : 'Auto (contour)'
+    : null
+
   return (
     <section className="page-section live-inspection">
       <div className="section-heading">
         <div><p className="eyebrow">CAMERA-BASED QUALITY CHECK</p><h2>Live Inspection</h2></div>
       </div>
-      <p className="muted">Capture a reference frame and drag around the complete bottle. Frames are reduced to a maximum 640-pixel side and analyzed every 2 seconds inside that selected region.</p>
+      <p className="muted">
+        {autoDetect
+          ? 'Auto mode: YOLO detects the bottle automatically each frame. Switch to Manual ROI for non-bottle objects or when auto-detection fails.'
+          : 'Manual ROI mode: capture a reference frame and drag around the complete bottle before starting.'}
+      </p>
       {cameraError && <div className="notice error" role="alert">{cameraError}</div>}
       <div className="live-controls panel">
         <div className="button-row">
@@ -486,12 +509,22 @@ function LiveInspectionPage({ refresh }) {
             {startingCamera ? 'Starting camera…' : 'Start Camera'}
           </button>
           <button className="button secondary" onClick={stopCamera} disabled={!cameraActive || saving}>Stop Camera</button>
-          <button className="button secondary" onClick={captureRoiFrame} disabled={!cameraActive || inspectionActive || frameBusy || saving}>Capture ROI frame</button>
-          <button className="button secondary" onClick={() => { setSelectedRoi(null); setRoiSelectionMode(true); setStatus('Drag around the complete bottle in the captured frame.') }} disabled={!framePreviewUrl || inspectionActive || saving}>Reselect ROI</button>
-          <button className="button secondary" onClick={() => { setSelectedRoi(null); setRoiSelectionMode(false) }} disabled={!selectedRoi || inspectionActive || saving}>Clear ROI</button>
-          <button className="button success" onClick={startInspection} disabled={!cameraActive || !selectedRoi || inspectionActive || saving}>Start Inspection</button>
+          <button
+            className={`button ${autoDetect ? 'secondary' : 'primary'}`}
+            onClick={() => { setAutoDetect((v) => !v); setStatus(autoDetect ? 'Manual ROI mode: capture a frame and drag the bottle region.' : 'Auto mode: YOLO will detect the bottle each frame.') }}
+            disabled={inspectionActive || saving}
+            title={autoDetect ? 'Switch to manual ROI selection' : 'Switch to YOLO auto-detection'}
+          >
+            {autoDetect ? 'Switch to Manual ROI' : 'Switch to Auto Detect'}
+          </button>
+          {!autoDetect && <>
+            <button className="button secondary" onClick={captureRoiFrame} disabled={!cameraActive || inspectionActive || frameBusy || saving}>Capture ROI frame</button>
+            <button className="button secondary" onClick={() => { setSelectedRoi(null); setRoiSelectionMode(true); setStatus('Drag around the complete bottle in the captured frame.') }} disabled={!framePreviewUrl || inspectionActive || saving}>Reselect ROI</button>
+            <button className="button secondary" onClick={() => { setSelectedRoi(null); setRoiSelectionMode(false) }} disabled={!selectedRoi || inspectionActive || saving}>Clear ROI</button>
+          </>}
+          <button className="button success" onClick={startInspection} disabled={!cameraActive || inspectionActive || saving || (!autoDetect && !selectedRoi)}>Start Inspection</button>
           <button className="button secondary" onClick={() => stopInspection()} disabled={!inspectionActive}>Stop Inspection</button>
-          <button className="button primary" onClick={saveInspection} disabled={saving || frameBusy || !selectedRoi || (!cameraActive && !latestFrameRef.current)}>
+          <button className="button primary" onClick={saveInspection} disabled={saving || frameBusy || (!autoDetect && !selectedRoi) || (!cameraActive && !latestFrameRef.current)}>
             {saving ? 'Saving inspection…' : 'Capture and Save Inspection'}
           </button>
         </div>
@@ -509,10 +542,11 @@ function LiveInspectionPage({ refresh }) {
             <div className="live-metrics">
               <p><span>Anomaly score</span><strong>{Number(latestResult.anomaly_score).toFixed(5)}</strong></p>
               <p><span>Prediction</span><strong className={`live-decision ${latestResult.decision}`}>{latestResult.decision === 'defect' ? 'Defect' : 'Normal'}</strong></p>
+              <p><span>Detection</span><strong>{detectionLabel}</strong></p>
               <p><span>Processing time</span><strong>{Number(latestResult.processing_time_seconds).toFixed(2)} s</strong></p>
             </div>
           ) : latestResult?.roi_status === 'no_bottle' ? (
-            <Empty>No bottle detected. Center one bottle in view.</Empty>
+            <Empty>No bottle detected. {autoDetect ? 'Center a bottle in view or switch to Manual ROI.' : 'Center one bottle in the camera view.'}</Empty>
           ) : latestResult?.roi_status === 'multiple_bottles' ? (
             <Empty>Multiple bottles detected. Inspect one bottle at a time.</Empty>
           ) : <Empty>No frame has been analyzed yet.</Empty>}
