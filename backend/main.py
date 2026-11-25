@@ -26,13 +26,16 @@ from agent.graph import run_detection
 from agent.run_agent import _clean_path
 from agent.tools import classify_defect, create_ticket, fetch_procedure, log_decision
 from backend.inference_dinov2 import call_dinov2_inference
+from backend.inference_roboflow import call_roboflow_inference
 from backend.inference_upload import (
     UPLOAD_ROOT,
     call_patchcore_inference,
     save_upload,
 )
 
-_ALLOWED_DETECTORS = {"dinov2", "patchcore"}
+_ALLOWED_DETECTORS         = {"dinov2", "patchcore"}
+_ALLOWED_LIVE_DETECTORS    = {"patchcore", "roboflow"}
+_LIVE_DETECTOR_DEFAULT     = "roboflow"
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
@@ -590,26 +593,53 @@ def create_app(database: Any = None) -> FastAPI:
     async def inspect_live_frame(
         file: UploadFile = File(...),
         roi_bbox: str | None = Form(default=None),
+        detector: str = Form(default=_LIVE_DETECTOR_DEFAULT),
     ):
+        if detector not in _ALLOWED_LIVE_DETECTORS:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Unknown live detector '{detector}'. Choose 'roboflow' or 'patchcore'.",
+            )
         normalized_roi = _parse_roi_bbox(roi_bbox)
-        inspection_id = f"live_{uuid4().hex}"
-        started = time.perf_counter()
-        logger.info("inspection_id=%s stage=live_frame_received", inspection_id)
+        inspection_id  = f"live_{uuid4().hex}"
+        started        = time.perf_counter()
+        logger.info(
+            "inspection_id=%s stage=live_frame_received detector=%s",
+            inspection_id, detector,
+        )
         try:
             original_path = await save_upload(file, inspection_id)
             logger.info("inspection_id=%s stage=live_frame_saved", inspection_id)
-            inference = await run_in_threadpool(
-                call_patchcore_inference,
-                original_path,
-                inspection_id,
-                roi_bbox=normalized_roi,
-                read_timeout_seconds=LIVE_INFERENCE_READ_TIMEOUT_SECONDS,
-            )
-            if inference.get("roi_status", "detected") != "detected":
+
+            if detector == "roboflow":
+                inference = await run_in_threadpool(
+                    call_roboflow_inference,
+                    original_path,
+                    inspection_id,
+                    normalized_roi,
+                )
+            else:
+                inference = await run_in_threadpool(
+                    call_patchcore_inference,
+                    original_path,
+                    inspection_id,
+                    roi_bbox=normalized_roi,
+                    read_timeout_seconds=LIVE_INFERENCE_READ_TIMEOUT_SECONDS,
+                )
+
+            roi_status = inference.get("roi_status", "detected")
+            if roi_status != "detected":
+                # No bottle found — do NOT create a ticket
+                logger.info(
+                    "inspection_id=%s stage=live_no_bottle status=%s",
+                    inspection_id, roi_status,
+                )
                 return {
-                    "roi_status": inference["roi_status"],
+                    "roi_status":     roi_status,
                     "roi_candidates": inference.get("roi_candidates", []),
+                    "detector":       detector,
                 }
+
             heatmap_data_url = await run_in_threadpool(
                 _live_visualization_data_url,
                 inference["heatmap_path"],
@@ -629,23 +659,26 @@ def create_app(database: Any = None) -> FastAPI:
                 "roi.png",
             )
             result = {
-                "roi_status": "detected",
-                "roi_bbox": inference["roi_bbox"],
-                "roi_source": inference.get("roi_source", "manual"),
-                "roi_confidence": inference.get("roi_confidence"),
-                "frame_size": inference["frame_size"],
-                "roi_data_url": roi_data_url,
-                "anomaly_score": inference["anomaly_score"],
-                "predicted_label": inference["predicted_label"],
-                "decision": inference["decision"],
-                "processing_time_seconds": inference["_processing_time_seconds"],
-                "heatmap_data_url": heatmap_data_url,
-                "overlay_data_url": overlay_data_url,
+                "roi_status":               "detected",
+                "roi_bbox":                 inference["roi_bbox"],
+                "roi_source":               inference.get("roi_source", "manual"),
+                "roi_confidence":           inference.get("roi_confidence"),
+                "frame_size":               inference["frame_size"],
+                "roi_data_url":             roi_data_url,
+                "anomaly_score":            inference["anomaly_score"],
+                "predicted_label":          inference["predicted_label"],
+                "decision":                 inference["decision"],
+                "processing_time_seconds":  inference["_processing_time_seconds"],
+                "heatmap_data_url":         heatmap_data_url,
+                "overlay_data_url":         overlay_data_url,
+                "detector":                 detector,
+                "model_name":               inference.get("model_name", ""),
             }
             logger.info(
-                "inspection_id=%s stage=live_frame_completed decision=%s elapsed_seconds=%.3f",
+                "inspection_id=%s stage=live_frame_completed decision=%s detector=%s elapsed_seconds=%.3f",
                 inspection_id,
                 inference["decision"],
+                detector,
                 time.perf_counter() - started,
             )
             return result

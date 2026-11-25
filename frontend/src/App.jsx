@@ -248,12 +248,19 @@ function LiveInspectionPage({ refresh }) {
   const requestRef = useRef(null)
   const busyRef = useRef(false)
   const inspectionActiveRef = useRef(false)
+  const pausedRef = useRef(false)
   const mountedRef = useRef(false)
   const latestFrameRef = useRef(null)
   const previewUrlRef = useRef('')
+  const defectCooldownRef = useRef(0)
+  const [cameraDevices, setCameraDevices] = useState([])
+  const [selectedDeviceId, setSelectedDeviceId] = useState('')
+  const [detector, setDetector] = useState('roboflow')
+  const [intervalMs, setIntervalMs] = useState(2000)
   const [cameraActive, setCameraActive] = useState(false)
   const [startingCamera, setStartingCamera] = useState(false)
   const [inspectionActive, setInspectionActive] = useState(false)
+  const [paused, setPaused] = useState(false)
   const [frameBusy, setFrameBusy] = useState(false)
   const [saving, setSaving] = useState(false)
   const [cameraError, setCameraError] = useState('')
@@ -265,16 +272,30 @@ function LiveInspectionPage({ refresh }) {
   const [roiSelectionMode, setRoiSelectionMode] = useState(false)
   const [autoDetect, setAutoDetect] = useState(true)
 
+  async function enumerateCameras() {
+    if (!navigator.mediaDevices?.enumerateDevices) return
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices()
+      const inputs = devices.filter((d) => d.kind === 'videoinput')
+      if (!mountedRef.current) return
+      setCameraDevices(inputs)
+      setSelectedDeviceId((prev) => prev || (inputs[0]?.deviceId ?? ''))
+    } catch {}
+  }
+
   useEffect(() => {
     mountedRef.current = true
+    void enumerateCameras()
+    const handleDeviceChange = () => { void enumerateCameras() }
+    navigator.mediaDevices?.addEventListener('devicechange', handleDeviceChange)
     return () => {
-      // Stop camera tracks and cancel browser work when this page is left.
       mountedRef.current = false
       inspectionActiveRef.current = false
       if (timerRef.current !== null) globalThis.clearInterval(timerRef.current)
       requestRef.current?.abort()
       streamRef.current?.getTracks().forEach((track) => track.stop())
       if (previewUrlRef.current) URL.revokeObjectURL(previewUrlRef.current)
+      navigator.mediaDevices?.removeEventListener('devicechange', handleDeviceChange)
     }
   }, [])
 
@@ -285,11 +306,11 @@ function LiveInspectionPage({ refresh }) {
       return
     }
     setStartingCamera(true)
+    await enumerateCameras()
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { width: { ideal: 640 }, height: { ideal: 480 } },
-        audio: false,
-      })
+      const videoConstraints = { width: { ideal: 640 }, height: { ideal: 480 } }
+      if (selectedDeviceId) videoConstraints.deviceId = { exact: selectedDeviceId }
+      const stream = await navigator.mediaDevices.getUserMedia({ video: videoConstraints, audio: false })
       if (!mountedRef.current) {
         stream.getTracks().forEach((track) => track.stop())
         return
@@ -297,6 +318,7 @@ function LiveInspectionPage({ refresh }) {
       streamRef.current = stream
       videoRef.current.srcObject = stream
       await videoRef.current.play()
+      await enumerateCameras()
       setCameraActive(true)
       setStatus('Capture a reference frame and select the whole bottle before inspection.')
     } catch (cameraFailure) {
@@ -308,6 +330,7 @@ function LiveInspectionPage({ refresh }) {
         NotAllowedError: 'Camera permission was denied. Allow camera access in your browser and try again.',
         NotFoundError: 'No camera was found. Connect a camera and try again.',
         NotReadableError: 'The camera is busy in another application.',
+        OverconstrainedError: 'The selected camera could not be opened. Choose a different camera.',
       }
       setCameraError(messages[cameraFailure.name] || 'The camera could not be started.')
       setCameraActive(false)
@@ -318,14 +341,35 @@ function LiveInspectionPage({ refresh }) {
 
   function stopInspection(message = 'Live inspection stopped.') {
     inspectionActiveRef.current = false
+    pausedRef.current = false
     if (timerRef.current !== null) {
       globalThis.clearInterval(timerRef.current)
       timerRef.current = null
     }
     if (mountedRef.current) {
       setInspectionActive(false)
+      setPaused(false)
       setStatus(message)
     }
+  }
+
+  function pauseInspection() {
+    if (!inspectionActiveRef.current || pausedRef.current) return
+    pausedRef.current = true
+    if (mountedRef.current) {
+      setPaused(true)
+      setStatus('Inspection paused. Press Resume to continue.')
+    }
+  }
+
+  function resumeInspection() {
+    if (!inspectionActiveRef.current || !pausedRef.current) return
+    pausedRef.current = false
+    if (mountedRef.current) {
+      setPaused(false)
+      setStatus('Inspection resumed.')
+    }
+    void inspectFrame()
   }
 
   function stopCamera() {
@@ -375,34 +419,48 @@ function LiveInspectionPage({ refresh }) {
   }
 
   async function inspectFrame() {
-    // Drop this timer tick rather than queueing another request behind a slow frame.
-    if (!inspectionActiveRef.current || busyRef.current) return
+    if (!inspectionActiveRef.current || busyRef.current || pausedRef.current) return
+
+    // Deduplication: suppress repeated defect submissions within cooldown window
+    const now = Date.now()
+    if (now < defectCooldownRef.current) {
+      const remaining = Math.ceil((defectCooldownRef.current - now) / 1000)
+      if (mountedRef.current) setStatus(`Defect already reported — resuming submissions in ${remaining}s.`)
+      return
+    }
+
     busyRef.current = true
     setFrameBusy(true)
     const controller = new AbortController()
     requestRef.current = controller
     try {
       const frame = await captureFrame()
-      if (!inspectionActiveRef.current || controller.signal.aborted) return
-      setStatus(autoDetect ? 'Sending frame to YOLO + PatchCore…' : 'Sending captured frame to PatchCore…')
+      if (!inspectionActiveRef.current || controller.signal.aborted || pausedRef.current) return
+      const detectorLabel = detector === 'roboflow' ? 'Roboflow DINOv2' : 'PatchCore'
+      setStatus(autoDetect ? `Sending frame to ${detectorLabel}…` : `Sending captured frame to ${detectorLabel}…`)
       const roi = autoDetect ? null : selectedRoi
-      const result = await inspectLiveFrame(frame, controller.signal, roi)
+      const result = await inspectLiveFrame(frame, controller.signal, roi, detector)
       if (!mountedRef.current) return
       setLatestResult(result)
       setCameraError('')
       if (result.roi_status === 'no_bottle') {
         setStatus(
           autoDetect
-            ? 'No bottle detected by YOLO. Center a bottle in view or switch to Manual ROI.'
+            ? 'No bottle detected. Center a bottle in view or switch to Manual ROI.'
             : 'No bottle detected. Center one bottle in the camera view.',
         )
       } else if (result.roi_status === 'multiple_bottles') {
         setStatus('Multiple bottles detected. Show one bottle at a time.')
       } else {
+        const decision = result.decision
+        if (decision === 'defect') {
+          defectCooldownRef.current = Date.now() + 8000
+        }
+        const decisionText = decision === 'defect' ? 'Defect detected' : decision === 'uncertain' ? 'Uncertain — sent for review' : 'Normal'
         setStatus(
           inspectionActiveRef.current
-            ? `Latest frame classified as ${result.decision}.`
-            : `Inspection stopped. Last frame: ${result.decision}.`,
+            ? `Latest frame: ${decisionText}.`
+            : `Inspection stopped. Last frame: ${decision}.`,
         )
       }
     } catch (frameFailure) {
@@ -431,17 +489,21 @@ function LiveInspectionPage({ refresh }) {
     }
     setCameraError('')
     setRoiSelectionMode(false)
+    defectCooldownRef.current = 0
+    pausedRef.current = false
     inspectionActiveRef.current = true
     setInspectionActive(true)
+    setPaused(false)
+    const detectorLabel = detector === 'roboflow' ? 'Roboflow DINOv2' : 'PatchCore'
     setStatus(
       autoDetect
-        ? 'Auto-detecting bottle every 2 seconds via YOLO. Busy frames are skipped.'
-        : 'Capturing frames every 2 seconds with manual ROI. Busy frames are skipped.',
+        ? `Auto-detecting bottle every ${intervalMs / 1000}s via ${detectorLabel}. Busy frames are skipped.`
+        : `Capturing frames every ${intervalMs / 1000}s with manual ROI. Busy frames are skipped.`,
     )
     void inspectFrame()
     timerRef.current = globalThis.setInterval(() => {
-      if (!busyRef.current) void inspectFrame()
-    }, 2000)
+      if (!busyRef.current && !pausedRef.current) void inspectFrame()
+    }, intervalMs)
   }
 
   async function saveInspection() {
@@ -458,7 +520,7 @@ function LiveInspectionPage({ refresh }) {
       if (!frame) throw new Error('Start the camera or capture a frame before saving.')
       const image = new File([frame], 'live-frame.jpg', { type: 'image/jpeg' })
       const roi = autoDetect ? null : selectedRoi
-      const result = await uploadInspection(image, roi)
+      const result = await uploadInspection(image, roi, detector)
       if (!mountedRef.current) return
       setSavedResult(result)
       setLatestResult((current) => current || result)
@@ -485,11 +547,19 @@ function LiveInspectionPage({ refresh }) {
     : selectedRoi
 
   const detectionLabel = hasPrediction
-    ? latestResult.roi_source === 'yolo_detection'
+    ? latestResult.roi_source === 'yolo'
       ? `YOLO auto-detect${latestResult.roi_confidence != null ? ` (${(latestResult.roi_confidence * 100).toFixed(0)}% conf)` : ''}`
       : latestResult.roi_source === 'manual'
         ? 'Manual ROI'
-        : 'Auto (contour)'
+        : latestResult.roi_source === 'contour'
+          ? 'Auto (contour)'
+          : (latestResult.roi_source ?? 'Auto')
+    : null
+
+  const decisionDisplay = hasPrediction
+    ? latestResult.decision === 'defect' ? 'Defect'
+      : latestResult.decision === 'uncertain' ? 'Uncertain'
+      : 'Normal'
     : null
 
   return (
@@ -499,11 +569,56 @@ function LiveInspectionPage({ refresh }) {
       </div>
       <p className="muted">
         {autoDetect
-          ? 'Auto mode: YOLO detects the bottle automatically each frame. Switch to Manual ROI for non-bottle objects or when auto-detection fails.'
+          ? 'Auto mode: the detector localizes the bottle each frame. Switch to Manual ROI when auto-detection fails.'
           : 'Manual ROI mode: capture a reference frame and drag around the complete bottle before starting.'}
       </p>
       {cameraError && <div className="notice error" role="alert">{cameraError}</div>}
       <div className="live-controls panel">
+        <div className="live-selectors">
+          <label className="live-selector-label">
+            Camera
+            <select
+              className="live-selector"
+              value={selectedDeviceId}
+              onChange={(e) => setSelectedDeviceId(e.target.value)}
+              disabled={cameraActive}
+            >
+              {cameraDevices.length === 0
+                ? <option value="">Default camera</option>
+                : cameraDevices.map((d) => (
+                    <option key={d.deviceId} value={d.deviceId}>
+                      {d.label || `Camera ${d.deviceId.slice(0, 8)}`}
+                    </option>
+                  ))}
+            </select>
+          </label>
+          <label className="live-selector-label">
+            Detector
+            <select
+              className="live-selector"
+              value={detector}
+              onChange={(e) => setDetector(e.target.value)}
+              disabled={inspectionActive || saving}
+            >
+              <option value="roboflow">Roboflow DINOv2 (bottles)</option>
+              <option value="patchcore">PatchCore (MVTec)</option>
+            </select>
+          </label>
+          <label className="live-selector-label">
+            Interval
+            <select
+              className="live-selector"
+              value={intervalMs}
+              onChange={(e) => setIntervalMs(Number(e.target.value))}
+              disabled={inspectionActive || saving}
+            >
+              <option value={1000}>1 s</option>
+              <option value={2000}>2 s</option>
+              <option value={3000}>3 s</option>
+              <option value={5000}>5 s</option>
+            </select>
+          </label>
+        </div>
         <div className="button-row">
           <button className="button primary" onClick={startCamera} disabled={cameraActive || startingCamera || saving}>
             {startingCamera ? 'Starting camera…' : 'Start Camera'}
@@ -511,9 +626,9 @@ function LiveInspectionPage({ refresh }) {
           <button className="button secondary" onClick={stopCamera} disabled={!cameraActive || saving}>Stop Camera</button>
           <button
             className={`button ${autoDetect ? 'secondary' : 'primary'}`}
-            onClick={() => { setAutoDetect((v) => !v); setStatus(autoDetect ? 'Manual ROI mode: capture a frame and drag the bottle region.' : 'Auto mode: YOLO will detect the bottle each frame.') }}
+            onClick={() => { setAutoDetect((v) => !v); setStatus(autoDetect ? 'Manual ROI mode: capture a frame and drag the bottle region.' : 'Auto mode: the detector will localize the bottle each frame.') }}
             disabled={inspectionActive || saving}
-            title={autoDetect ? 'Switch to manual ROI selection' : 'Switch to YOLO auto-detection'}
+            title={autoDetect ? 'Switch to manual ROI selection' : 'Switch to auto-detection'}
           >
             {autoDetect ? 'Switch to Manual ROI' : 'Switch to Auto Detect'}
           </button>
@@ -523,6 +638,12 @@ function LiveInspectionPage({ refresh }) {
             <button className="button secondary" onClick={() => { setSelectedRoi(null); setRoiSelectionMode(false) }} disabled={!selectedRoi || inspectionActive || saving}>Clear ROI</button>
           </>}
           <button className="button success" onClick={startInspection} disabled={!cameraActive || inspectionActive || saving || (!autoDetect && !selectedRoi)}>Start Inspection</button>
+          {inspectionActive && !paused && (
+            <button className="button secondary" onClick={pauseInspection}>Pause</button>
+          )}
+          {inspectionActive && paused && (
+            <button className="button primary" onClick={resumeInspection}>Resume</button>
+          )}
           <button className="button secondary" onClick={() => stopInspection()} disabled={!inspectionActive}>Stop Inspection</button>
           <button className="button primary" onClick={saveInspection} disabled={saving || frameBusy || (!autoDetect && !selectedRoi) || (!cameraActive && !latestFrameRef.current)}>
             {saving ? 'Saving inspection…' : 'Capture and Save Inspection'}
@@ -533,7 +654,7 @@ function LiveInspectionPage({ refresh }) {
       <div className="live-grid">
         <article className="panel">
           <div className="panel-heading"><div><p className="eyebrow">CAMERA FEED</p><h3>{cameraActive ? 'Camera connected' : 'Camera stopped'}</h3></div></div>
-          <video ref={videoRef} className="live-video" autoPlay muted playsInline aria-label="Live laptop camera preview" />
+          <video ref={videoRef} className="live-video" autoPlay muted playsInline aria-label="Live camera preview" />
           <canvas ref={canvasRef} className="capture-canvas" aria-hidden="true" />
         </article>
         <article className="panel live-result">
@@ -541,9 +662,10 @@ function LiveInspectionPage({ refresh }) {
           {hasPrediction ? (
             <div className="live-metrics">
               <p><span>Anomaly score</span><strong>{Number(latestResult.anomaly_score).toFixed(5)}</strong></p>
-              <p><span>Prediction</span><strong className={`live-decision ${latestResult.decision}`}>{latestResult.decision === 'defect' ? 'Defect' : 'Normal'}</strong></p>
+              <p><span>Prediction</span><strong className={`live-decision ${latestResult.decision}`}>{decisionDisplay}</strong></p>
               <p><span>Detection</span><strong>{detectionLabel}</strong></p>
-              <p><span>Processing time</span><strong>{Number(latestResult.processing_time_seconds).toFixed(2)} s</strong></p>
+              <p><span>Model</span><strong>{latestResult.model_name ?? latestResult.detector ?? detector}</strong></p>
+              <p><span>Processing time</span><strong>{Number(latestResult.processing_time_seconds ?? latestResult._processing_time_seconds ?? 0).toFixed(2)} s</strong></p>
             </div>
           ) : latestResult?.roi_status === 'no_bottle' ? (
             <Empty>No bottle detected. {autoDetect ? 'Center a bottle in view or switch to Manual ROI.' : 'Center one bottle in the camera view.'}</Empty>
@@ -572,8 +694,8 @@ function LiveInspectionPage({ refresh }) {
         {hasPrediction && latestResult.roi_data_url && (
           <figure className="panel"><figcaption>Detected bottle ROI</figcaption><img src={latestResult.roi_data_url} alt="Cropped bottle region" /></figure>
         )}
-        {hasPrediction && <figure className="panel"><figcaption>ROI anomaly heatmap</figcaption><img src={latestResult.heatmap_data_url} alt="PatchCore heatmap mapped to the camera frame" /></figure>}
-        {hasPrediction && <figure className="panel"><figcaption>Full-frame heatmap overlay</figcaption><img src={latestResult.overlay_data_url} alt="PatchCore ROI heatmap overlaid on the original frame" /></figure>}
+        {hasPrediction && <figure className="panel"><figcaption>ROI anomaly heatmap</figcaption><img src={latestResult.heatmap_data_url} alt="Anomaly heatmap mapped to the camera frame" /></figure>}
+        {hasPrediction && <figure className="panel"><figcaption>Full-frame heatmap overlay</figcaption><img src={latestResult.overlay_data_url} alt="ROI heatmap overlaid on the original frame" /></figure>}
       </div>
       {savedResult && (
         <div className="notice upload-result" role="status">

@@ -49,10 +49,11 @@ export const uploadInspection = (file, roiBBox = null, detector = 'dinov2') => {
   body.append('detector', detector)
   return json('/api/inspections/upload', { method: 'POST', body })
 }
-export const inspectLiveFrame = (file, signal, roiBBox) => {
+export const inspectLiveFrame = (file, signal, roiBBox, detector = 'roboflow') => {
   const body = new FormData()
   body.append('file', file, 'live-frame.jpg')
   if (roiBBox) body.append('roi_bbox', JSON.stringify(roiBBox))
+  body.append('detector', detector)
   return json('/api/live-inspections/frame', { method: 'POST', body, signal })
 }
 export const getTickets = (filters = {}) => json(`/api/tickets${queryString(filters)}`)

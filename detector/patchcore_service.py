@@ -44,8 +44,57 @@ class PatchcoreRequestHandler(BaseHTTPRequestHandler):
             return
         self._send_json(200, self.engine.health())
 
+    def _handle_roi(self, payload: dict) -> None:
+        """YOLO bottle ROI detection — returns bbox or no_bottle."""
+        image_path = payload.get("image_path")
+        if not isinstance(image_path, str):
+            self._send_json(400, {"detail": "image_path is required."})
+            return
+        try:
+            source = Path(image_path).resolve()
+        except (OSError, ValueError):
+            self._send_json(400, {"detail": "Invalid image_path."})
+            return
+        project_root = Path(__file__).resolve().parents[1]
+        try:
+            source.relative_to(project_root)
+        except ValueError:
+            self._send_json(403, {"detail": "Image path is outside the project directory."})
+            return
+        if not source.is_file():
+            self._send_json(404, {"detail": "Image file not found."})
+            return
+        try:
+            from PIL import Image as _Image
+            from detector.yolo_detector import YOLOBottleDetector, detect_bottle_yolo
+            from detector.bottle_roi import NoBottleDetectedError
+            if not hasattr(PatchcoreRequestHandler, "_yolo") or PatchcoreRequestHandler._yolo is None:
+                PatchcoreRequestHandler._yolo = YOLOBottleDetector()
+            with _Image.open(source) as _im:
+                _img = _im.convert("RGB")
+            roi = detect_bottle_yolo(_img, PatchcoreRequestHandler._yolo)
+            x1, y1, x2, y2 = roi.bbox
+            self._send_json(200, {
+                "roi_status":  "detected",
+                "bbox":        {"x1": x1, "y1": y1, "x2": x2, "y2": y2},
+                "confidence":  float(roi.confidence),
+                "source":      "yolo",
+            })
+        except Exception as e:
+            self._send_json(200, {"roi_status": "no_bottle", "reason": str(e)[:120]})
+
     def do_POST(self) -> None:
-        if urlparse(self.path).path != "/predict":
+        path = urlparse(self.path).path
+        if path == "/roi":
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                payload = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+            except Exception:
+                self._send_json(400, {"detail": "Invalid JSON."})
+                return
+            self._handle_roi(payload)
+            return
+        if path != "/predict":
             self._send_json(404, {"detail": "Endpoint was not found."})
             return
         try:
