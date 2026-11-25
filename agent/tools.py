@@ -66,13 +66,16 @@ def classify_defect(
         defect_type = "unspecified_anomaly"
         confidence = "medium"
     else:
-        # Broad highlights suggest contamination; localized highlights suggest damage.
-        defect_type = (
-            "contamination"
-            if hot_fraction >= 0.12
-            else "broken_or_chipped_bottle"
-        )
-        # These are simple heatmap heuristics; connect a reviewed classifier here later.
+        # With threshold-relative heatmap normalization only truly anomalous patches
+        # appear hot. Require a very high hot_fraction (>= 0.30) before claiming
+        # contamination; otherwise default to unspecified_anomaly to avoid fabricating
+        # a specific type from insufficient evidence.
+        if hot_fraction >= 0.30:
+            defect_type = "contamination"
+        elif hot_fraction <= 0.05:
+            defect_type = "broken_or_chipped_bottle"
+        else:
+            defect_type = "unspecified_anomaly"
         confidence = "medium"
         relative_gap = abs(score - high_threshold) / abs(high_threshold)
         if relative_gap <= 0.05:

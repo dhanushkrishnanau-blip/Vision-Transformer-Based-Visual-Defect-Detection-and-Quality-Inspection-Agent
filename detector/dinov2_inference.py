@@ -148,12 +148,11 @@ class DINOv2InferenceEngine:
 
         roi_width, roi_height = roi_image.size
         values = np.asarray(anomaly_map, dtype="float32")
-        spread = float(np.ptp(values))
-        normalized = (
-            (values - float(values.min())) / spread
-            if spread > 0
-            else np.zeros_like(values, dtype="float32")
-        )
+        # Threshold-relative normalization: values at 2 × high_threshold → full red.
+        # This keeps normal images (all distances << high_threshold) mostly blue,
+        # so heatmap color conveys actual severity rather than just per-image rank.
+        clip_max = max(2.0 * self.high_threshold, float(values.max()) * 0.1, 1e-6)
+        normalized = np.clip(values / clip_max, 0.0, 1.0).astype("float32")
         normalized_resized = cv2.resize(
             normalized, (roi_width, roi_height), interpolation=cv2.INTER_CUBIC
         )

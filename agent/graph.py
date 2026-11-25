@@ -6,7 +6,7 @@ from typing import Any, Literal, TypedDict
 from langgraph.graph import END, StateGraph
 
 from agent import tools
-from agent.llm import LLMClientError, classify_inspection
+from agent.llm import LLMClientError, LLMUnavailableError, classify_inspection
 from agent.tools import (
     classify_defect,
     create_ticket,
@@ -134,7 +134,18 @@ def _classify(state: AgentState) -> dict[str, Any]:
                 "high_threshold": result["high_threshold"],
             }
         )
+    except LLMUnavailableError as error:
+        # Ollama is unreachable or timed out — keep rule-based classification and
+        # proceed to ticket creation.  The product IS defective; availability failures
+        # must not block corrective action.
+        return {
+            **classified,
+            "llm_rationale": f"LLM unavailable ({_error_text(error)}); rule-based fallback used.",
+            "stage": "classify_defect",
+        }
     except LLMClientError as error:
+        # LLM returned a bad or contradictory response — route to human review so a
+        # person can verify the classification before a ticket is raised.
         return {
             **classified,
             "error": _error_text(error),

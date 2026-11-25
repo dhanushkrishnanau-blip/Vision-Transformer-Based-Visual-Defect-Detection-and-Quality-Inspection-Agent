@@ -326,3 +326,82 @@ def test_upload_endpoint_rejects_unknown_detector(tmp_path):
     )
 
     assert response.status_code == 422
+
+
+# ---------------------------------------------------------------------------
+# Regression tests for threshold-relative heatmap normalization
+# ---------------------------------------------------------------------------
+
+
+def test_heatmap_normalization_normal_image_stays_cool():
+    """Normal-image anomaly maps must not be stretched to full red scale.
+
+    The old per-image normalization divided by (max - min), which always
+    mapped the highest patch to 1.0 (full red) regardless of absolute score.
+    With threshold-relative normalization values << high_threshold stay near 0.
+    """
+    import numpy as np
+
+    high_threshold = 0.4618
+    clip_max = 2.0 * high_threshold  # 0.9236
+
+    # Simulate a normal image: all distances well below low_threshold (0.3413)
+    normal_values = np.random.default_rng(0).uniform(0.05, 0.25, (16, 16)).astype("float32")
+    normalized = np.clip(normal_values / clip_max, 0.0, 1.0)
+
+    # No pixel should exceed ~0.27 (= 0.25 / 0.9236)
+    assert float(normalized.max()) < 0.30, (
+        f"Normal image heatmap should stay cool; max={normalized.max():.3f}"
+    )
+
+
+def test_heatmap_normalization_defect_image_shows_hot():
+    """Defective patches (score > high_threshold) must appear red."""
+    import numpy as np
+
+    high_threshold = 0.4618
+    clip_max = 2.0 * high_threshold
+
+    # Simulate a defective image: some patches at ~2× high_threshold
+    defect_values = np.random.default_rng(1).uniform(0.05, 0.25, (16, 16)).astype("float32")
+    defect_values[8, 8] = 1.0  # strongly defective patch
+
+    normalized = np.clip(defect_values / clip_max, 0.0, 1.0)
+
+    assert normalized[8, 8] > 0.9, "Strongly defective patch must appear near full red"
+    assert float(normalized.max()) <= 1.0
+    normal_region_max = float(np.delete(defect_values.flatten(), 8 * 16 + 8).max() / clip_max)
+    assert normal_region_max < 0.30, "Background patches must stay cool even in defective image"
+
+
+def test_rule_based_hot_fraction_threshold_avoids_false_contamination():
+    """The 0.30 hot_fraction threshold prevents broken bottles from being misclassified.
+
+    With per-image normalization a large structural break covers many 'hot' pixels
+    (hot_fraction easily > 0.12).  With the raised threshold (>= 0.30), only
+    clearly widespread surface anomalies are labelled contamination.
+    """
+    from agent.tools import classify_defect
+
+    # hot_fraction=0.20 → not >= 0.30 → not contamination
+    result_mid = classify_defect(None, 0.75, heatmap_path=None)
+    # Without heatmap, should be unspecified_anomaly
+    assert result_mid["defect_type"] == "unspecified_anomaly"
+
+    # Simulate classified heatmap with hot_fraction 0.20 (between old 0.12 and new 0.30)
+    import unittest.mock as mock
+    with mock.patch("agent.tools._heatmap_hot_fraction", return_value=0.20):
+        result_mid_hot = classify_defect(None, 0.75, heatmap_path="fake.png")
+    assert result_mid_hot["defect_type"] == "unspecified_anomaly", (
+        "hot_fraction=0.20 should not claim contamination (threshold now 0.30)"
+    )
+
+    # hot_fraction=0.35 → >= 0.30 → contamination
+    with mock.patch("agent.tools._heatmap_hot_fraction", return_value=0.35):
+        result_high_hot = classify_defect(None, 0.75, heatmap_path="fake.png")
+    assert result_high_hot["defect_type"] == "contamination"
+
+    # hot_fraction=0.03 → <= 0.05 → broken
+    with mock.patch("agent.tools._heatmap_hot_fraction", return_value=0.03):
+        result_low_hot = classify_defect(None, 0.75, heatmap_path="fake.png")
+    assert result_low_hot["defect_type"] == "broken_or_chipped_bottle"

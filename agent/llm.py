@@ -4,6 +4,7 @@ import json
 import ipaddress
 import math
 import os
+import time
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -15,7 +16,9 @@ from dotenv import load_dotenv
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 OLLAMA_API_URL = "http://localhost:11434/api/chat"
 DEFAULT_MODEL = "qwen3:1.7b"
-REQUEST_TIMEOUT_SECONDS = 20
+REQUEST_TIMEOUT_SECONDS = 60
+_MAX_RETRIES = 2
+_RETRY_DELAY_SECONDS = 2
 SUPPORTED_DEFECT_TYPES = frozenset(
     {
         "broken_or_chipped_bottle",
@@ -30,6 +33,14 @@ _RESPONSE_FIELDS = frozenset({"defect_type", "rationale"})
 
 class LLMClientError(RuntimeError):
     """Raised when LLM configuration, requests, or responses are invalid."""
+
+
+class LLMUnavailableError(LLMClientError):
+    """Raised when Ollama is unreachable, timed out, or returned an HTTP error.
+
+    Callers that need a deterministic fallback should catch this subclass;
+    validation failures (bad JSON, contradictory type) remain LLMClientError.
+    """
 
 
 def _client_settings() -> tuple[str, str]:
@@ -188,6 +199,8 @@ def classify_inspection(metadata: Mapping[str, object]) -> dict[str, str]:
         "stream": False,
         "temperature": 0,
         "format": "json",
+        # Disable thinking tokens — qwen3 thinking mode makes responses 10–30× slower.
+        "think": False,
         "messages": [
             {
                 "role": "system",
@@ -211,22 +224,27 @@ def classify_inspection(metadata: Mapping[str, object]) -> dict[str, str]:
         ],
     }
 
-    try:
-        response = requests.post(
-            api_url,
-            headers={"Content-Type": "application/json"},
-            json=payload,
-            timeout=REQUEST_TIMEOUT_SECONDS,
-        )
-    except requests.Timeout:
-        raise LLMClientError("Ollama request timed out.") from None
-    except requests.RequestException as error:
-        raise LLMClientError(
-            f"Ollama request failed ({type(error).__name__})."
-        ) from None
+    last_error: str = "Unknown error."
+    for attempt in range(1 + _MAX_RETRIES):
+        try:
+            response = requests.post(
+                api_url,
+                headers={"Content-Type": "application/json"},
+                json=payload,
+                timeout=REQUEST_TIMEOUT_SECONDS,
+            )
+            break
+        except requests.Timeout:
+            last_error = "Ollama request timed out."
+        except requests.RequestException as error:
+            last_error = f"Ollama request failed ({type(error).__name__})."
+        if attempt < _MAX_RETRIES:
+            time.sleep(_RETRY_DELAY_SECONDS)
+    else:
+        raise LLMUnavailableError(last_error) from None
 
     if not response.ok:
-        raise LLMClientError(f"Ollama returned HTTP {response.status_code}.")
+        raise LLMUnavailableError(f"Ollama returned HTTP {response.status_code}.")
 
     try:
         body = response.json()

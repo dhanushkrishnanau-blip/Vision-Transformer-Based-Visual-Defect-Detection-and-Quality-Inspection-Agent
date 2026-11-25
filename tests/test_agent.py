@@ -216,17 +216,62 @@ def test_malformed_ollama_json_routes_to_review(monkeypatch) -> None:
         (llm.requests.Timeout("slow"), "timed out"),
     ],
 )
-def test_ollama_request_failures_route_to_review(
+def test_ollama_availability_failures_create_ticket_with_rule_fallback(
     monkeypatch, failure, message
 ) -> None:
+    """Availability failures (timeout/network) must NOT block ticket creation.
+
+    The product is confirmed defective; a ticket must be raised using the
+    rule-based fallback.  Human review is not appropriate here.
+    """
+    monkeypatch.setattr(llm, "_RETRY_DELAY_SECONDS", 0)
     use_mocked_ollama(monkeypatch, error=failure)
     db = InMemoryDB()
 
-    result = run_detection(db, detection("ollama-failure", "defect"))
+    result = run_detection(db, detection("ollama-unavailable", "defect"))
 
-    assert result["review_created"] is True
-    assert message in db.reviews[0]["reason"]
-    assert db.tickets == []
+    assert len(db.tickets) == 1, "Defect must get a ticket even when Ollama is unavailable"
+    assert message in result.get("llm_rationale", ""), (
+        f"llm_rationale should record the error; got: {result.get('llm_rationale')}"
+    )
+    assert db.reviews == [], "Availability failure must not create an unnecessary review"
+
+
+def test_ollama_retries_on_timeout(monkeypatch) -> None:
+    """Confirm that up to _MAX_RETRIES attempts are made on timeout."""
+    monkeypatch.setattr(llm, "_RETRY_DELAY_SECONDS", 0)
+    calls: list[int] = []
+
+    def fake_post(url, **kwargs):
+        calls.append(1)
+        raise llm.requests.Timeout("slow")
+
+    monkeypatch.setattr(graph, "classify_inspection", llm.classify_inspection)
+    monkeypatch.setattr(llm, "load_dotenv", lambda *args, **kwargs: None)
+    monkeypatch.setenv("LLM_PROVIDER", "ollama")
+    monkeypatch.setenv("LLM_MODEL", "qwen3:1.7b")
+    monkeypatch.setattr(llm.requests, "post", fake_post)
+
+    db = InMemoryDB()
+    run_detection(db, detection("retry-count", "defect"))
+
+    assert len(calls) == 1 + llm._MAX_RETRIES, (
+        f"Expected {1 + llm._MAX_RETRIES} attempts; got {len(calls)}"
+    )
+    assert len(db.tickets) == 1, "Ticket must still be created after retries exhausted"
+
+
+def test_ollama_think_false_sent_in_payload(monkeypatch) -> None:
+    """Confirm that think=False is always sent to prevent qwen3 thinking tokens."""
+    monkeypatch.setattr(llm, "_RETRY_DELAY_SECONDS", 0)
+    calls = use_mocked_ollama(monkeypatch)
+    run_detection(InMemoryDB(), detection("think-payload", "defect"))
+
+    assert len(calls) == 1
+    payload = calls[0][1]["json"]
+    assert payload.get("think") is False, (
+        "think=False must be set to prevent qwen3 thinking tokens that cause timeouts"
+    )
 
 
 def test_invalid_model_confidence_field_routes_to_review(monkeypatch) -> None:
