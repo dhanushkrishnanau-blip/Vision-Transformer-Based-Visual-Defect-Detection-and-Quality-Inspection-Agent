@@ -30,6 +30,19 @@ _REAL_DATA_AVAILABLE = (
 # ---------------------------------------------------------------------------
 
 
+@pytest.fixture(autouse=True)
+def _clean_test_inspection_dirs():
+    """Remove any leftover test inspection dirs before and after each integration test."""
+    import shutil
+    heatmap_root = PROJECT_ROOT / "demo_data" / "heatmaps" / "inspections"
+    _test_ids = ["test_good_000", "test_defect_000", "test_duplicate_000"]
+    for tid in _test_ids:
+        shutil.rmtree(heatmap_root / tid, ignore_errors=True)
+    yield
+    for tid in _test_ids:
+        shutil.rmtree(heatmap_root / tid, ignore_errors=True)
+
+
 @pytest.mark.skipif(not _REAL_DATA_AVAILABLE, reason="MVTec data or FAISS index not available")
 def test_dinov2_engine_scores_good_image_as_normal_or_uncertain():
     from detector.dinov2_inference import DINOv2InferenceEngine
