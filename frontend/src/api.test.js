@@ -80,7 +80,7 @@ describe('inspectLiveFrame', () => {
 })
 
 // ---------------------------------------------------------------------------
-// uploadInspection — roi_bbox FormData behaviour (regression guard)
+// uploadInspection — roi_bbox and detector FormData behaviour
 // ---------------------------------------------------------------------------
 
 describe('uploadInspection', () => {
@@ -101,5 +101,23 @@ describe('uploadInspection', () => {
     await uploadInspection(file, roi)
     expect(spy.body.has('roi_bbox')).toBe(true)
     expect(JSON.parse(spy.body.get('roi_bbox'))).toEqual(roi)
+  })
+
+  it('defaults detector to dinov2 when no detector is supplied', async () => {
+    const file = new File(['x'], 'bottle.png', { type: 'image/png' })
+    await uploadInspection(file, null)
+    expect(spy.body.get('detector')).toBe('dinov2')
+  })
+
+  it('sends the requested detector when explicitly supplied', async () => {
+    const file = new File(['x'], 'bottle.png', { type: 'image/png' })
+    await uploadInspection(file, null, 'patchcore')
+    expect(spy.body.get('detector')).toBe('patchcore')
+  })
+
+  it('always includes the detector field', async () => {
+    const file = new File(['x'], 'bottle.png', { type: 'image/png' })
+    await uploadInspection(file, null, 'dinov2')
+    expect(spy.body.has('detector')).toBe(true)
   })
 })

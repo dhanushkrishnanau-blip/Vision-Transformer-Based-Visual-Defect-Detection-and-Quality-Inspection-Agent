@@ -42,10 +42,11 @@ export const getHealth = () => json('/api/health')
 export const getOverview = () => json('/api/overview')
 export const getInspections = (filters = {}) => json(`/api/inspections${queryString({ limit: 500, ...filters })}`)
 export const getInspection = (id) => json(`/api/inspections/${encodeURIComponent(id)}`)
-export const uploadInspection = (file, roiBBox = null) => {
+export const uploadInspection = (file, roiBBox = null, detector = 'dinov2') => {
   const body = new FormData()
   body.append('file', file)
   if (roiBBox) body.append('roi_bbox', JSON.stringify(roiBBox))
+  body.append('detector', detector)
   return json('/api/inspections/upload', { method: 'POST', body })
 }
 export const inspectLiveFrame = (file, signal, roiBBox) => {

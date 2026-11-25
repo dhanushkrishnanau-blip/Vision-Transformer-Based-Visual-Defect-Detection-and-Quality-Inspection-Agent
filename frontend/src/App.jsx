@@ -650,6 +650,7 @@ function InspectionsPage({ filter, setFilter, selectedId, setSelectedId, setErro
   const [uploadResult, setUploadResult] = useState(null)
   const [previewUrl, setPreviewUrl] = useState('')
   const [selectedUploadRoi, setSelectedUploadRoi] = useState(null)
+  const [selectedDetector, setSelectedDetector] = useState('dinov2')
   const fileInputRef = useRef(null)
 
   useEffect(() => {
@@ -699,7 +700,7 @@ function InspectionsPage({ filter, setFilter, selectedId, setSelectedId, setErro
     setUploading(true)
     setUploadResult(null)
     try {
-      const result = await uploadInspection(file, selectedUploadRoi)
+      const result = await uploadInspection(file, selectedUploadRoi, selectedDetector)
       setUploadResult(result)
       setFilter('all')
       setSelectedId(result.inspection_id)
@@ -752,6 +753,12 @@ function InspectionsPage({ filter, setFilter, selectedId, setSelectedId, setErro
         <div className="upload-controls">
           <form className="upload-form" onSubmit={handleUpload}>
             <input ref={fileInputRef} name="uploadFile" type="file" accept=".jpg,.jpeg,.png,.bmp,.tif,.tiff,image/jpeg,image/png,image/bmp,image/tiff" onChange={handleFileSelection} />
+            <label className="filter-control">Detector
+              <select value={selectedDetector} onChange={(e) => setSelectedDetector(e.target.value)}>
+                <option value="dinov2">DINOv2 + FAISS</option>
+                <option value="patchcore">PatchCore (baseline)</option>
+              </select>
+            </label>
             <button className="button primary" type="submit" disabled={uploading}>
               {uploading ? 'Inspecting…' : 'Upload inspection'}
             </button>

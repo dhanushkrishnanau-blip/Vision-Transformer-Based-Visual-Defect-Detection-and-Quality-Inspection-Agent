@@ -25,11 +25,14 @@ from agent.db import InMemoryDB, SupabaseDB, SupabaseError
 from agent.graph import run_detection
 from agent.run_agent import _clean_path
 from agent.tools import classify_defect, create_ticket, fetch_procedure, log_decision
+from backend.inference_dinov2 import call_dinov2_inference
 from backend.inference_upload import (
     UPLOAD_ROOT,
     call_patchcore_inference,
     save_upload,
 )
+
+_ALLOWED_DETECTORS = {"dinov2", "patchcore"}
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
@@ -453,21 +456,39 @@ def create_app(database: Any = None) -> FastAPI:
         request: Request,
         file: UploadFile = File(...),
         roi_bbox: str | None = Form(default=None),
+        detector: str = Form(default="dinov2"),
         db: Any = Depends(_get_database),
     ):
+        if detector not in _ALLOWED_DETECTORS:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Unknown detector '{detector}'. Choose 'dinov2' or 'patchcore'.",
+            )
         normalized_roi = _parse_roi_bbox(roi_bbox)
         inspection_id = getattr(request.state, "inspection_id", None) or uuid4().hex
         timestamp = datetime.now(timezone.utc).isoformat()
-        logger.info("inspection_id=%s stage=upload_validation_started", inspection_id)
+        logger.info(
+            "inspection_id=%s stage=upload_validation_started detector=%s",
+            inspection_id,
+            detector,
+        )
         try:
             original_path = await save_upload(file, inspection_id)
             logger.info("inspection_id=%s stage=upload_saved", inspection_id)
-            inference = await run_in_threadpool(
-                call_patchcore_inference,
-                original_path,
-                inspection_id,
-                roi_bbox=normalized_roi,
-            )
+            if detector == "patchcore":
+                inference = await run_in_threadpool(
+                    call_patchcore_inference,
+                    original_path,
+                    inspection_id,
+                    roi_bbox=normalized_roi,
+                )
+            else:
+                inference = await run_in_threadpool(
+                    call_dinov2_inference,
+                    original_path,
+                    inspection_id,
+                    roi_bbox=normalized_roi,
+                )
             if inference.get("roi_status", "detected") != "detected":
                 raise HTTPException(
                     status_code=422,
@@ -537,6 +558,7 @@ def create_app(database: Any = None) -> FastAPI:
             "inspection_id": agent_state.get("inspection_id", inspection_id),
             "filename": Path(file.filename or "uploaded-image").name,
             "timestamp": timestamp,
+            "detector": detector,
             "model_name": inference.get("model_name", "Anomalib PatchCore"),
             "model_version": inference.get("model_version", "Patchcore/MVTecAD/bottle/v0"),
             "checkpoint_id": inference.get("checkpoint_id", "model.ckpt"),

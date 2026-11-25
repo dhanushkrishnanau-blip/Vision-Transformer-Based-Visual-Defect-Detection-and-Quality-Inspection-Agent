@@ -6,10 +6,11 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 import numpy as np
-from sklearn.metrics import roc_auc_score
+from sklearn.metrics import f1_score, precision_score, recall_score, roc_auc_score, roc_curve
 
 from detector.config import (
     IMAGE_EXTENSIONS,
+    MODEL_NAME,
     OUTPUT_DIR,
     TEST_ROOT,
     THRESHOLDS_PATH,
@@ -65,6 +66,22 @@ def evaluate() -> None:
         raise ValueError("Image AUROC needs both good and defective test images.")
     image_auroc = roc_auc_score(labels, scores)
 
+    # Binary classification metrics.
+    # Uncertain predictions are treated as predicted-normal (conservative production behaviour).
+    binary_pred = [
+        int(decision_for_score(s, low_threshold, high_threshold) == "defect")
+        for _, _, s in test_records
+    ]
+    binary_truth = [int(kind != "good") for _, kind, _ in test_records]
+    precision = float(precision_score(binary_truth, binary_pred, zero_division=0))
+    recall = float(recall_score(binary_truth, binary_pred, zero_division=0))
+    f1 = float(f1_score(binary_truth, binary_pred, zero_division=0))
+    tp = sum(t == 1 and p == 1 for t, p in zip(binary_truth, binary_pred))
+    tn = sum(t == 0 and p == 0 for t, p in zip(binary_truth, binary_pred))
+    fp = sum(t == 0 and p == 1 for t, p in zip(binary_truth, binary_pred))
+    fn = sum(t == 1 and p == 0 for t, p in zip(binary_truth, binary_pred))
+    fpr_arr, tpr_arr, roc_thr = roc_curve(labels, scores)
+
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     thresholds = {
         "low_threshold": low_threshold,
@@ -72,6 +89,45 @@ def evaluate() -> None:
     }
     with THRESHOLDS_PATH.open("w", encoding="utf-8") as file:
         json.dump(thresholds, file, indent=2)
+
+    report = {
+        "model": "DINOv2+FAISS",
+        "backbone": MODEL_NAME,
+        "dataset": "MVTecAD/bottle",
+        "train_images": 188,
+        "validation_images": len(validation_scores),
+        "test_images": len(test_records),
+        "image_auroc": image_auroc,
+        "low_threshold": low_threshold,
+        "high_threshold": high_threshold,
+        "uncertain_treatment": (
+            "Uncertain predictions (score between low and high threshold) are treated as "
+            "predicted-normal in binary classification metrics. AUROC uses raw anomaly scores "
+            "and is threshold-independent."
+        ),
+        "precision": precision,
+        "recall": recall,
+        "f1_score": f1,
+        "confusion_matrix": {"tp": tp, "tn": tn, "fp": fp, "fn": fn},
+        "roc_curve": {
+            "fpr": fpr_arr.tolist(),
+            "tpr": tpr_arr.tolist(),
+            "thresholds": [float(t) for t in roc_thr],
+        },
+        "per_image": [
+            {
+                "filename": path.name,
+                "defect_type": kind,
+                "score": score,
+                "decision": decision_for_score(score, low_threshold, high_threshold),
+                "ground_truth": "normal" if kind == "good" else "defect",
+            }
+            for path, kind, score in test_records
+        ],
+    }
+    report_path = OUTPUT_DIR / "evaluation_report.json"
+    with report_path.open("w", encoding="utf-8") as file:
+        json.dump(report, file, indent=2)
 
     print(f"Test image AUROC: {image_auroc:.4f}")
     print("AUROC by defect type (that defect type versus good test images):")
@@ -114,12 +170,15 @@ def evaluate() -> None:
         )
     print(f"Missed defects (not labelled defect): {missed_defects}")
     print(f"False alarms (good images labelled defect): {false_alarms}")
+    print(f"Precision: {precision:.4f}  Recall: {recall:.4f}  F1: {f1:.4f}")
+    print(f"Confusion matrix: TP={tp}  TN={tn}  FP={fp}  FN={fn}")
 
     print("Test image decisions:")
     for path, defect_type, score in test_records:
         decision = decision_for_score(score, low_threshold, high_threshold)
         print(f"  {path.name} [{defect_type}]: {decision}")
     print(f"Saved thresholds to {THRESHOLDS_PATH}")
+    print(f"Saved evaluation report to {report_path}")
 
 
 if __name__ == "__main__":

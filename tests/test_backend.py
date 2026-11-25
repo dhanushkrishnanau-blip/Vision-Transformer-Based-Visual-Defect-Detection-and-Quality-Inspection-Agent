@@ -8,7 +8,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from agent.db import InMemoryDB
-from backend import inference_upload
+from backend import inference_dinov2, inference_upload
 import backend.main as backend_main
 from backend.main import create_app
 
@@ -223,18 +223,18 @@ def test_upload_inspection_mocked_inference(
     monkeypatch.setattr(backend_main, "save_upload", fake_save_upload)
     monkeypatch.setattr(
         backend_main,
-        "call_patchcore_inference",
+        "call_dinov2_inference",
         lambda image_path, inspection_id, *, roi_bbox=None: {
             "inspection_id": inspection_id,
-            "anomaly_score": 0.934,
+            "anomaly_score": 0.512,
             "predicted_label": True,
             "decision": "defect",
-            "decision_source": "checkpoint_predicted_label",
-            "checkpoint_image_threshold": 38.8471,
-            "threshold_usage": "not_used_for_decision",
-            "model_name": "Anomalib PatchCore",
-            "model_version": "Patchcore/MVTecAD/bottle/v0",
-            "checkpoint_id": "model.ckpt",
+            "decision_source": "dinov2_threshold",
+            "checkpoint_image_threshold": None,
+            "threshold_usage": "threshold_based_decision",
+            "model_name": "DINOv2 + FAISS",
+            "model_version": "facebook/dinov2-small/faiss-flat",
+            "checkpoint_id": "patches.faiss",
             "heatmap_path": str(
                 tmp_path / "demo_data" / "heatmaps" / "inspections" / inspection_id / "heatmap.png"
             ),
@@ -263,18 +263,19 @@ def test_upload_inspection_mocked_inference(
     assert response.status_code == 200
     body = response.json()
     assert body["filename"] == "bottle.png"
-    assert body["anomaly_score"] == 0.934
+    assert body["anomaly_score"] == 0.512
     assert body["predicted_label"] is True
     assert body["decision"] == "defect"
+    assert body["detector"] == "dinov2"
     assert body["status"] == "completed"
     assert body["original_url"].startswith("/api/images/original/")
     assert body["heatmap_url"].startswith("/api/images/heatmap/")
     assert body["overlay_url"].startswith("/api/images/overlay/")
     assert body["roi_url"].startswith("/api/images/roi/")
     assert body["roi_bbox"] == {"x1": 10, "y1": 20, "x2": 30, "y2": 50}
-    assert body["checkpoint_image_threshold"] == 38.8471
-    assert body["threshold_usage"] == "not_used_for_decision"
-    assert body["decision_source"] == "checkpoint_predicted_label"
+    assert body["checkpoint_image_threshold"] is None
+    assert body["threshold_usage"] == "threshold_based_decision"
+    assert body["decision_source"] == "dinov2_threshold"
     assert body["processing_time_seconds"] == 0.25
     assert len(database.list_inspections()) == 4
 
@@ -294,11 +295,11 @@ def test_upload_returns_service_unavailable(
     def unavailable(image_path, inspection_id, **_kwargs):
         raise backend_main.HTTPException(
             status_code=503,
-            detail="PatchCore inference service is unavailable.",
+            detail="DINOv2 inference is unavailable.",
         )
 
     monkeypatch.setattr(backend_main, "save_upload", fake_save_upload)
-    monkeypatch.setattr(backend_main, "call_patchcore_inference", unavailable)
+    monkeypatch.setattr(backend_main, "call_dinov2_inference", unavailable)
 
     response = client.post(
         "/api/inspections/upload",
@@ -562,7 +563,7 @@ def test_uploaded_image_with_no_bottle_is_rejected_and_cleaned(
     monkeypatch.setattr(backend_main, "save_upload", fake_save_upload)
     monkeypatch.setattr(
         backend_main,
-        "call_patchcore_inference",
+        "call_dinov2_inference",
         lambda *_args, **_kwargs: {
             "roi_status": "no_bottle",
             "roi_candidates": [],
