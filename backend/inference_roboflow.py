@@ -117,7 +117,7 @@ class RoboflowEngine:
             return {
                 "roi_status": "detected",
                 "bbox": {"x1": x1, "y1": y1, "x2": x2, "y2": y2},
-                "confidence": float(roi.confidence),
+                "confidence": float(roi.confidence) if roi.confidence is not None else 0.0,
                 "source": "contour",
             }
         except (NoBottleDetectedError, MultipleBottlesDetectedError):

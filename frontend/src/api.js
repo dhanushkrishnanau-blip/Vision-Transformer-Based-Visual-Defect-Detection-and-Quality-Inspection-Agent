@@ -73,3 +73,15 @@ export const resolveReview = (id, reviewer_label, notes) => json(`/api/reviews/$
 export const getReport = async (ticketId) => (
   await request(`/api/reports/${encodeURIComponent(ticketId)}/html`)
 ).blob()
+
+export const runAudit = (inspectionId) =>
+  json(`/api/audit/${encodeURIComponent(inspectionId)}`, { method: 'POST' })
+
+export const getAudit = (inspectionId) =>
+  json(`/api/audit/${encodeURIComponent(inspectionId)}`)
+
+export const chatWithAssistant = (question, inspectionId = null) =>
+  json('/api/assistant/chat', {
+    method: 'POST',
+    body: JSON.stringify({ question, inspection_id: inspectionId || null }),
+  })

@@ -25,17 +25,21 @@ from agent.db import InMemoryDB, SupabaseDB, SupabaseError
 from agent.graph import run_detection
 from agent.run_agent import _clean_path
 from agent.tools import classify_defect, create_ticket, fetch_procedure, log_decision
+from backend.auditor import run_audit
+from backend.assistant import answer_question
 from backend.inference_dinov2 import call_dinov2_inference
+from backend.inference_hybrid import call_hybrid_inference
 from backend.inference_roboflow import call_roboflow_inference
 from backend.inference_upload import (
     UPLOAD_ROOT,
     call_patchcore_inference,
     save_upload,
 )
+from backend.inference_yolo import call_yolo_inference
 
 _ALLOWED_DETECTORS         = {"dinov2", "patchcore"}
-_ALLOWED_LIVE_DETECTORS    = {"patchcore", "roboflow"}
-_LIVE_DETECTOR_DEFAULT     = "roboflow"
+_ALLOWED_LIVE_DETECTORS    = {"patchcore", "roboflow", "yolo", "hybrid"}
+_LIVE_DETECTOR_DEFAULT     = "hybrid"
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
@@ -60,6 +64,13 @@ class ReviewResolution(BaseModel):
 
     reviewer_label: Literal["defect", "normal"]
     notes: str = Field(default="", max_length=4000)
+
+
+class ChatMessage(BaseModel):
+    """A question for the AI Quality Assistant."""
+
+    question:      str      = Field(..., min_length=1, max_length=2000)
+    inspection_id: str | None = Field(default=None)
 
 
 def _seed_offline_database(inspection_id: str | None = None) -> InMemoryDB:
@@ -364,7 +375,8 @@ table{{border-collapse:collapse;width:100%;margin-top:1rem}}th,td{{border:1px so
 def create_app(database: Any = None) -> FastAPI:
     """Create the API and optionally inject an in-memory database for tests."""
     application = FastAPI(title="InspectAI Dashboard API", version="1.0")
-    application.state.database = database
+    application.state.database    = database
+    application.state.audit_cache = {}  # inspection_id → audit result dict
 
     @application.middleware("http")
     async def upload_request_context(request: Request, call_next):
@@ -598,7 +610,10 @@ def create_app(database: Any = None) -> FastAPI:
         if detector not in _ALLOWED_LIVE_DETECTORS:
             raise HTTPException(
                 status_code=422,
-                detail=f"Unknown live detector '{detector}'. Choose 'roboflow' or 'patchcore'.",
+                detail=(
+                    f"Unknown live detector '{detector}'. "
+                    "Choose 'hybrid', 'yolo', 'roboflow', or 'patchcore'."
+                ),
             )
         normalized_roi = _parse_roi_bbox(roi_bbox)
         inspection_id  = f"live_{uuid4().hex}"
@@ -618,7 +633,20 @@ def create_app(database: Any = None) -> FastAPI:
                     inspection_id,
                     normalized_roi,
                 )
-            else:
+            elif detector == "yolo":
+                inference = await run_in_threadpool(
+                    call_yolo_inference,
+                    original_path,
+                    inspection_id,
+                )
+            elif detector == "hybrid":
+                inference = await run_in_threadpool(
+                    call_hybrid_inference,
+                    original_path,
+                    inspection_id,
+                    normalized_roi,
+                )
+            else:  # patchcore
                 inference = await run_in_threadpool(
                     call_patchcore_inference,
                     original_path,
@@ -628,52 +656,59 @@ def create_app(database: Any = None) -> FastAPI:
                 )
 
             roi_status = inference.get("roi_status", "detected")
+
+            if roi_status == "error":
+                raise HTTPException(
+                    status_code=503,
+                    detail=inference.get("error", "Live inference service is unavailable."),
+                )
+
             if roi_status != "detected":
-                # No bottle found — do NOT create a ticket
                 logger.info(
                     "inspection_id=%s stage=live_no_bottle status=%s",
                     inspection_id, roi_status,
                 )
                 return {
-                    "roi_status":     roi_status,
+                    "roi_status":   roi_status,
                     "roi_candidates": inference.get("roi_candidates", []),
-                    "detector":       detector,
+                    "detector":     detector,
+                    "yolo_state":   inference.get("yolo_state"),
+                    "detections":   inference.get("detections", []),
+                    "frame_size":   inference.get("frame_size"),
                 }
 
-            heatmap_data_url = await run_in_threadpool(
-                _live_visualization_data_url,
-                inference["heatmap_path"],
-                inspection_id,
-                "heatmap.png",
-            )
-            overlay_data_url = await run_in_threadpool(
-                _live_visualization_data_url,
-                inference["overlay_path"],
-                inspection_id,
-                "overlay.png",
-            )
-            roi_data_url = await run_in_threadpool(
-                _live_visualization_data_url,
-                inference["roi_path"],
-                inspection_id,
-                "roi.png",
-            )
-            result = {
-                "roi_status":               "detected",
-                "roi_bbox":                 inference["roi_bbox"],
-                "roi_source":               inference.get("roi_source", "manual"),
-                "roi_confidence":           inference.get("roi_confidence"),
-                "frame_size":               inference["frame_size"],
-                "roi_data_url":             roi_data_url,
-                "anomaly_score":            inference["anomaly_score"],
-                "predicted_label":          inference["predicted_label"],
-                "decision":                 inference["decision"],
-                "processing_time_seconds":  inference["_processing_time_seconds"],
-                "heatmap_data_url":         heatmap_data_url,
-                "overlay_data_url":         overlay_data_url,
-                "detector":                 detector,
-                "model_name":               inference.get("model_name", ""),
+            # ── Encode visualization images as data URLs (optional per detector) ──
+            result: dict = {
+                "roi_status":              "detected",
+                "roi_bbox":                inference.get("roi_bbox"),
+                "roi_source":              inference.get("roi_source"),
+                "roi_confidence":          inference.get("roi_confidence"),
+                "frame_size":              inference.get("frame_size"),
+                "anomaly_score":           inference.get("anomaly_score", 0.0),
+                "predicted_label":         inference.get("predicted_label", False),
+                "decision":                inference["decision"],
+                "processing_time_seconds": inference["_processing_time_seconds"],
+                "detector":                detector,
+                "model_name":              inference.get("model_name", ""),
+                "yolo_state":              inference.get("yolo_state"),
+                "detections":              inference.get("detections", []),
+                "inference_ms":            inference.get("inference_ms"),
             }
+
+            for field, filename in (
+                ("heatmap_path", "heatmap.png"),
+                ("overlay_path", "overlay.png"),
+                ("roi_path",     "roi.png"),
+            ):
+                if inference.get(field):
+                    url_key = field.replace("_path", "_data_url")
+                    result[url_key] = await run_in_threadpool(
+                        _live_visualization_data_url,
+                        inference[field],
+                        inspection_id,
+                        filename,
+                    )
+
             logger.info(
                 "inspection_id=%s stage=live_frame_completed decision=%s detector=%s elapsed_seconds=%.3f",
                 inspection_id,
@@ -802,6 +837,56 @@ def create_app(database: Any = None) -> FastAPI:
     def report_html(ticket_id: str, db: Any = Depends(_get_database)):
         report_content = _report_html(_report_data(db, ticket_id))
         return HTMLResponse(report_content)
+
+    # ── AI Quality Auditor ────────────────────────────────────────────────────
+
+    @application.post("/api/audit/{inspection_id}")
+    async def run_audit_endpoint(inspection_id: str, request: Request, db: Any = Depends(_get_database)):
+        """Run the LangGraph AI audit workflow on a saved inspection."""
+        iid = inspection_id.strip()
+        if not iid or "/" in iid or ".." in iid:
+            raise HTTPException(status_code=422, detail="Invalid inspection ID.")
+        logger.info("inspection_id=%s stage=audit_started", iid)
+        try:
+            result = await run_in_threadpool(run_audit, db, iid)
+        except Exception as exc:
+            logger.error("inspection_id=%s stage=audit_failed error=%s", iid, type(exc).__name__)
+            raise HTTPException(status_code=500, detail="AI audit could not be completed.") from None
+        if result.get("error"):
+            raise HTTPException(status_code=404, detail=result["error"])
+        request.app.state.audit_cache[iid] = result
+        logger.info(
+            "inspection_id=%s stage=audit_completed recommendation=%s source=%s",
+            iid, result.get("audit_recommendation"), result.get("audit_source"),
+        )
+        return result
+
+    @application.get("/api/audit/{inspection_id}")
+    def get_audit_result(inspection_id: str, request: Request):
+        """Return a previously cached audit result for this session."""
+        iid = inspection_id.strip()
+        result = request.app.state.audit_cache.get(iid)
+        if not result:
+            raise HTTPException(
+                status_code=404,
+                detail="No audit result found. Run the AI Audit first.",
+            )
+        return result
+
+    @application.post("/api/assistant/chat")
+    async def chat(message: ChatMessage, db: Any = Depends(_get_database)):
+        """Answer a natural language quality question using DB data + LLM."""
+        q = message.question.strip()
+        iid = (message.inspection_id or "").strip() or None
+        logger.info("stage=assistant_chat question_len=%d inspection_id=%s", len(q), iid)
+        try:
+            result = await run_in_threadpool(answer_question, db, q, iid)
+        except Exception as exc:
+            logger.error("stage=assistant_failed error=%s", type(exc).__name__)
+            raise HTTPException(status_code=500, detail="Assistant could not answer the question.") from None
+        return result
+
+    # ── Image serving ─────────────────────────────────────────────────────────
 
     def _image_response(inspection_id: str, heatmap: bool, db: Any):
         row = _find_inspection(db, inspection_id)

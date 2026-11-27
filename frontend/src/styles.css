@@ -148,10 +148,86 @@ tbody tr:last-child td { border-bottom: 0; }
 .live-metrics p { display: flex; justify-content: space-between; gap: 16px; margin: 0; padding: 12px 0; border-bottom: 1px solid var(--border); color: var(--muted); font-size: 13px; }
 .live-metrics strong { color: var(--navy); text-align: right; }
 .live-decision.normal { color: var(--green); }.live-decision.defect { color: var(--red); }.live-decision.uncertain { color: var(--amber); }
+
+/* YOLO state badge */
+.yolo-state-badge { display: inline-block; padding: 2px 10px; border-radius: 999px; font-size: 12px; font-weight: 700; letter-spacing: .4px; }
+.yolo-state-pass    { background: #d1fae5; color: #065f46; }
+.yolo-state-defect  { background: #fee2e2; color: #991b1b; }
+.yolo-state-review  { background: #fef3c7; color: #92400e; }
+.yolo-state-no-bottle { background: #e5e7eb; color: #374151; }
+
+/* YOLO detections list */
+.yolo-defect-list { margin-top: 4px; display: grid; gap: 4px; }
+.yolo-defect-item { display: flex; justify-content: space-between; align-items: center; padding: 7px 10px; border-radius: 6px; background: #fee2e2; border: 1px solid #fca5a5; font-size: 12px; }
+.yolo-defect-item span { color: #7f1d1d; font-weight: 600; text-transform: capitalize; }
+.yolo-defect-item strong { color: #991b1b; font-size: 13px; }
+.yolo-normal-item { background: #d1fae5; border-color: #6ee7b7; }
+.yolo-normal-item span { color: #064e3b; }
+.yolo-normal-item strong { color: #065f46; }
+
 .live-visuals figure { min-width: 0; margin: 0; }
 .live-visuals figcaption { margin-bottom: 10px; color: var(--muted); font-size: 12px; font-weight: 700; }
 .live-visuals img { display: block; width: 100%; max-height: 320px; border-radius: 7px; background: #edf1f5; object-fit: contain; }
 .live-visuals .roi-selector-stage img { max-height: none; object-fit: fill; }
+
+/* ── AI Auditor page ─────────────────────────────────────────────────────── */
+.audit-controls { display: flex; flex-direction: column; gap: 14px; }
+.audit-select { min-width: 400px; }
+.audit-meta { display: flex; flex-wrap: wrap; gap: 18px; padding: 10px 0 2px; font-size: 13px; color: var(--muted); }
+.audit-meta span { display: flex; gap: 6px; align-items: center; }
+
+.audit-results { display: flex; flex-direction: column; gap: 16px; margin-top: 16px; }
+.audit-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+
+/* Decision comparison */
+.audit-decision-panel {}
+.audit-decision-row { display: flex; align-items: center; gap: 20px; padding: 16px 0 12px; }
+.audit-decision-cell { display: flex; flex-direction: column; gap: 8px; }
+.audit-arrow { font-size: 24px; color: var(--muted); flex-shrink: 0; }
+.audit-badge { display: inline-block; padding: 6px 18px; border-radius: 999px; font-size: 14px; font-weight: 700; letter-spacing: .5px; }
+
+.audit-source-badge { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
+.audit-source { display: inline-block; padding: 2px 10px; border-radius: 999px; font-size: 11px; font-weight: 700; letter-spacing: .3px; }
+.audit-source.llm { background: #dbeafe; color: #1e40af; }
+.audit-source.rule { background: #f3f4f6; color: #374151; }
+.audit-source.review-flag { background: #fef3c7; color: #92400e; }
+
+.audit-evidence { margin: 0; padding: 10px 12px; background: #f8fafc; border-radius: 7px; font-size: 12px; color: var(--muted); border: 1px solid var(--border); }
+
+.audit-label { margin: 10px 0 5px; font-size: 11px; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: .4px; }
+.audit-list { margin: 0 0 8px; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
+.audit-list li { line-height: 1.5; }
+.conflict-list li { color: #991b1b; }
+.fp-list li { color: #92400e; }
+
+.audit-explanation { margin: 0 0 8px; font-size: 14px; line-height: 1.65; color: var(--navy); }
+
+.audit-action-panel {}
+.audit-corrective-action { font-size: 14px; line-height: 1.65; color: var(--navy); background: #f0fdf4; border: 1px solid #bbf7d0; border-radius: 7px; padding: 12px 14px; margin: 0 0 8px; }
+.audit-ticket-info { margin-top: 10px; padding: 10px 12px; background: #f8fafc; border-radius: 7px; border: 1px solid var(--border); font-size: 13px; }
+
+/* ── AI Quality Assistant chat ───────────────────────────────────────────── */
+.audit-chat-panel { margin-top: 16px; }
+.chat-samples { display: flex; flex-wrap: wrap; gap: 7px; margin-bottom: 14px; }
+.chat-sample-btn { padding: 5px 12px; border-radius: 999px; border: 1px solid var(--border); background: #f8fafc; color: var(--navy); font-size: 12px; cursor: pointer; transition: background .15s; }
+.chat-sample-btn:hover { background: #e8f0fe; border-color: #93c5fd; }
+
+.chat-thread { max-height: 400px; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; padding: 8px 0; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); margin-bottom: 12px; }
+.chat-msg { display: flex; flex-direction: column; gap: 3px; padding: 10px 14px; border-radius: 10px; max-width: 90%; }
+.chat-msg-user { background: #1a7ec8; color: #fff; align-self: flex-end; }
+.chat-msg-assistant { background: #f3f4f6; align-self: flex-start; }
+.chat-msg-error { background: #fee2e2; }
+.chat-role { font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: .5px; opacity: .7; }
+.chat-msg-user .chat-role { color: rgba(255,255,255,.8); }
+.chat-text { margin: 0; font-size: 13px; line-height: 1.6; white-space: pre-wrap; }
+.chat-msg-user .chat-text { color: #fff; }
+.chat-source { font-size: 10px; opacity: .6; margin-top: 2px; }
+.chat-thinking { font-style: italic; opacity: .7; }
+
+.chat-input-row { display: flex; gap: 10px; }
+.chat-input { flex: 1; padding: 9px 14px; border: 1px solid var(--border); border-radius: 8px; font-size: 14px; background: #fff; color: var(--navy); }
+.chat-input:focus { outline: none; border-color: #1a7ec8; box-shadow: 0 0 0 3px rgba(26,126,200,.12); }
+.chat-input:disabled { background: #f3f4f6; }
 
 @media (max-width: 1100px) {
   .main-content { padding: 26px 24px 48px; }

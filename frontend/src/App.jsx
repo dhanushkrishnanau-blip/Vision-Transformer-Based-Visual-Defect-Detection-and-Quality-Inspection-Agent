@@ -12,10 +12,12 @@ import {
   resolveReview,
   uploadInspection,
   updateTicket,
+  runAudit,
+  chatWithAssistant,
 } from './api.js'
 import './styles.css'
 
-const pages = ['Overview', 'Inspections', 'Live Inspection', 'Tickets', 'Review queue', 'Reports']
+const pages = ['Overview', 'Inspections', 'Live Inspection', 'Tickets', 'Review queue', 'Reports', 'AI Auditor']
 const decisions = ['normal', 'uncertain', 'defect']
 const statuses = ['open', 'in_progress', 'closed']
 
@@ -235,9 +237,60 @@ function Dashboard() {
             setError={setError}
           />
         )}
+        {page === 'AI Auditor' && (
+          <AuditPage setError={setError} />
+        )}
       </main>
     </div>
   )
+}
+
+const DETECTOR_LABELS = {
+  hybrid:   'Hybrid YOLOv8n + DINOv2',
+  yolo:     'YOLOv8n Fast',
+  roboflow: 'Roboflow DINOv2',
+  patchcore:'PatchCore',
+}
+
+const YOLO_STATE_LABELS = {
+  'NO BOTTLE': 'No Bottle',
+  PASS:        'Pass',
+  REVIEW:      'Review',
+  DEFECT:      'Defect Detected',
+}
+
+async function drawAnnotatedFrame(blob, detections, frameSize) {
+  if (!blob || !detections?.length || !frameSize?.width) return null
+  const canvas = document.createElement('canvas')
+  canvas.width  = frameSize.width
+  canvas.height = frameSize.height
+  const ctx = canvas.getContext('2d')
+  if (!ctx) return null
+
+  const img = new Image()
+  const imgUrl = URL.createObjectURL(blob)
+  await new Promise(resolve => { img.onload = resolve; img.onerror = resolve; img.src = imgUrl })
+  URL.revokeObjectURL(imgUrl)
+  ctx.drawImage(img, 0, 0, canvas.width, canvas.height)
+
+  for (const det of detections) {
+    const [x1, y1, x2, y2] = det.box
+    const color = det.is_defect ? '#d41e22' : '#1a7ec8'
+    ctx.lineWidth   = det.is_defect ? 3 : 2
+    ctx.strokeStyle = color
+    ctx.strokeRect(x1, y1, x2 - x1, y2 - y1)
+
+    const label = `${det.class_name}  ${(det.conf * 100).toFixed(0)}%`
+    ctx.font = 'bold 12px Segoe UI,Arial,sans-serif'
+    const tw  = ctx.measureText(label).width
+    const ly  = Math.max(y1, 20)
+    ctx.fillStyle = det.is_defect ? 'rgba(212,30,34,0.85)' : 'rgba(26,126,200,0.85)'
+    ctx.fillRect(x1, ly - 19, tw + 8, 21)
+    ctx.fillStyle = '#fff'
+    ctx.fillText(label, x1 + 4, ly - 4)
+  }
+
+  return new Promise(resolve => canvas.toBlob(b => resolve(b ? URL.createObjectURL(b) : null), 'image/jpeg', 0.9))
 }
 
 function LiveInspectionPage({ refresh }) {
@@ -252,10 +305,13 @@ function LiveInspectionPage({ refresh }) {
   const mountedRef = useRef(false)
   const latestFrameRef = useRef(null)
   const previewUrlRef = useRef('')
+  const annotatedUrlRef = useRef('')
   const defectCooldownRef = useRef(0)
+  const heatmapCounterRef = useRef(0)
+  const fpsTimesRef = useRef([])
   const [cameraDevices, setCameraDevices] = useState([])
   const [selectedDeviceId, setSelectedDeviceId] = useState('')
-  const [detector, setDetector] = useState('roboflow')
+  const [detector, setDetector] = useState('hybrid')
   const [intervalMs, setIntervalMs] = useState(2000)
   const [cameraActive, setCameraActive] = useState(false)
   const [startingCamera, setStartingCamera] = useState(false)
@@ -266,11 +322,13 @@ function LiveInspectionPage({ refresh }) {
   const [cameraError, setCameraError] = useState('')
   const [status, setStatus] = useState('Start the camera to begin.')
   const [framePreviewUrl, setFramePreviewUrl] = useState('')
+  const [annotatedFrameUrl, setAnnotatedFrameUrl] = useState('')
   const [latestResult, setLatestResult] = useState(null)
   const [savedResult, setSavedResult] = useState(null)
   const [selectedRoi, setSelectedRoi] = useState(null)
   const [roiSelectionMode, setRoiSelectionMode] = useState(false)
   const [autoDetect, setAutoDetect] = useState(true)
+  const [fps, setFps] = useState(0)
 
   async function enumerateCameras() {
     if (!navigator.mediaDevices?.enumerateDevices) return
@@ -295,6 +353,7 @@ function LiveInspectionPage({ refresh }) {
       requestRef.current?.abort()
       streamRef.current?.getTracks().forEach((track) => track.stop())
       if (previewUrlRef.current) URL.revokeObjectURL(previewUrlRef.current)
+      if (annotatedUrlRef.current) URL.revokeObjectURL(annotatedUrlRef.current)
       navigator.mediaDevices?.removeEventListener('devicechange', handleDeviceChange)
     }
   }, [])
@@ -421,11 +480,10 @@ function LiveInspectionPage({ refresh }) {
   async function inspectFrame() {
     if (!inspectionActiveRef.current || busyRef.current || pausedRef.current) return
 
-    // Deduplication: suppress repeated defect submissions within cooldown window
     const now = Date.now()
     if (now < defectCooldownRef.current) {
       const remaining = Math.ceil((defectCooldownRef.current - now) / 1000)
-      if (mountedRef.current) setStatus(`Defect already reported — resuming submissions in ${remaining}s.`)
+      if (mountedRef.current) setStatus(`Defect already reported — resuming in ${remaining}s.`)
       return
     }
 
@@ -436,41 +494,83 @@ function LiveInspectionPage({ refresh }) {
     try {
       const frame = await captureFrame()
       if (!inspectionActiveRef.current || controller.signal.aborted || pausedRef.current) return
-      const detectorLabel = detector === 'roboflow' ? 'Roboflow DINOv2' : 'PatchCore'
-      setStatus(autoDetect ? `Sending frame to ${detectorLabel}…` : `Sending captured frame to ${detectorLabel}…`)
+
+      // Dual-interval for hybrid: fast YOLO every frame, full hybrid every 3rd
+      let effectiveDetector = detector
+      if (detector === 'hybrid') {
+        heatmapCounterRef.current++
+        effectiveDetector = heatmapCounterRef.current % 3 === 0 ? 'hybrid' : 'yolo'
+      }
+
+      const detLabel = DETECTOR_LABELS[detector] || detector
+      setStatus(`Sending frame to ${detLabel}…`)
       const roi = autoDetect ? null : selectedRoi
-      const result = await inspectLiveFrame(frame, controller.signal, roi, detector)
+      const result = await inspectLiveFrame(frame, controller.signal, roi, effectiveDetector)
       if (!mountedRef.current) return
-      setLatestResult(result)
+
       setCameraError('')
+
+      // Merge: when running fast YOLO sub-call, preserve existing heatmap from last hybrid call
+      if (effectiveDetector === 'yolo' && detector === 'hybrid') {
+        setLatestResult(prev => {
+          if (!result || result.roi_status === 'no_bottle' || result.roi_status === 'multiple_bottles') {
+            return { ...(prev || {}), ...result }
+          }
+          return {
+            ...(prev || {}),
+            ...result,
+            heatmap_data_url: prev?.heatmap_data_url,
+            overlay_data_url: prev?.overlay_data_url,
+            roi_data_url:     prev?.roi_data_url,
+          }
+        })
+      } else {
+        setLatestResult(result)
+      }
+
+      // FPS tracking
+      fpsTimesRef.current.push(Date.now())
+      if (fpsTimesRef.current.length > 10) fpsTimesRef.current.shift()
+      if (fpsTimesRef.current.length >= 2) {
+        const elapsed = (fpsTimesRef.current[fpsTimesRef.current.length - 1] - fpsTimesRef.current[0]) / 1000
+        setFps((fpsTimesRef.current.length - 1) / Math.max(elapsed, 0.001))
+      }
+
+      // Annotated frame with YOLO boxes
+      const dets = result?.detections
+      if (dets?.length > 0 && result?.frame_size && latestFrameRef.current) {
+        drawAnnotatedFrame(latestFrameRef.current, dets, result.frame_size).then(url => {
+          if (!mountedRef.current || !url) return
+          if (annotatedUrlRef.current) URL.revokeObjectURL(annotatedUrlRef.current)
+          annotatedUrlRef.current = url
+          setAnnotatedFrameUrl(url)
+        })
+      }
+
       if (result.roi_status === 'no_bottle') {
-        setStatus(
-          autoDetect
-            ? 'No bottle detected. Center a bottle in view or switch to Manual ROI.'
-            : 'No bottle detected. Center one bottle in the camera view.',
-        )
+        setStatus(autoDetect
+          ? 'No bottle detected. Center a bottle in view or switch to Manual ROI.'
+          : 'No bottle detected. Center one bottle in the camera view.')
       } else if (result.roi_status === 'multiple_bottles') {
         setStatus('Multiple bottles detected. Show one bottle at a time.')
+      } else if (result.roi_status === 'error') {
+        setCameraError(result.error || 'Inference service unavailable.')
       } else {
         const decision = result.decision
-        if (decision === 'defect') {
-          defectCooldownRef.current = Date.now() + 8000
-        }
-        const decisionText = decision === 'defect' ? 'Defect detected' : decision === 'uncertain' ? 'Uncertain — sent for review' : 'Normal'
-        setStatus(
-          inspectionActiveRef.current
-            ? `Latest frame: ${decisionText}.`
-            : `Inspection stopped. Last frame: ${decision}.`,
-        )
+        if (decision === 'defect') defectCooldownRef.current = Date.now() + 8000
+        const yoloState = result.yolo_state
+        const stateText = yoloState
+          ? (YOLO_STATE_LABELS[yoloState] || yoloState)
+          : (decision === 'defect' ? 'Defect detected' : decision === 'uncertain' ? 'Uncertain — sent for review' : 'Normal')
+        setStatus(inspectionActiveRef.current
+          ? `Latest: ${stateText}.`
+          : `Stopped. Last frame: ${stateText}.`)
       }
     } catch (frameFailure) {
       if (frameFailure.name === 'AbortError') return
       if (!mountedRef.current) return
       inspectionActiveRef.current = false
-      if (timerRef.current !== null) {
-        globalThis.clearInterval(timerRef.current)
-        timerRef.current = null
-      }
+      if (timerRef.current !== null) { globalThis.clearInterval(timerRef.current); timerRef.current = null }
       setInspectionActive(false)
       setStatus('Live inspection paused after an error.')
       setCameraError(frameFailure.message)
@@ -490,16 +590,17 @@ function LiveInspectionPage({ refresh }) {
     setCameraError('')
     setRoiSelectionMode(false)
     defectCooldownRef.current = 0
+    heatmapCounterRef.current = 0
+    fpsTimesRef.current = []
+    setFps(0)
     pausedRef.current = false
     inspectionActiveRef.current = true
     setInspectionActive(true)
     setPaused(false)
-    const detectorLabel = detector === 'roboflow' ? 'Roboflow DINOv2' : 'PatchCore'
-    setStatus(
-      autoDetect
-        ? `Auto-detecting bottle every ${intervalMs / 1000}s via ${detectorLabel}. Busy frames are skipped.`
-        : `Capturing frames every ${intervalMs / 1000}s with manual ROI. Busy frames are skipped.`,
-    )
+    const detLabel = DETECTOR_LABELS[detector] || detector
+    setStatus(autoDetect
+      ? `Auto-detecting every ${intervalMs / 1000}s via ${detLabel}. Busy frames are skipped.`
+      : `Capturing every ${intervalMs / 1000}s with manual ROI. Busy frames skipped.`)
     void inspectFrame()
     timerRef.current = globalThis.setInterval(() => {
       if (!busyRef.current && !pausedRef.current) void inspectFrame()
@@ -520,11 +621,13 @@ function LiveInspectionPage({ refresh }) {
       if (!frame) throw new Error('Start the camera or capture a frame before saving.')
       const image = new File([frame], 'live-frame.jpg', { type: 'image/jpeg' })
       const roi = autoDetect ? null : selectedRoi
-      const result = await uploadInspection(image, roi, detector)
+      // hybrid/yolo use dinov2 for the permanent record (avoids auto-ticket on 21.7% FP rate)
+      const saveDetector = (detector === 'hybrid' || detector === 'yolo') ? 'dinov2' : detector
+      const result = await uploadInspection(image, roi, saveDetector)
       if (!mountedRef.current) return
       setSavedResult(result)
       setLatestResult((current) => current || result)
-      setStatus(`Inspection ${result.inspection_id} was saved.`)
+      setStatus(`Inspection ${result.inspection_id} saved (${saveDetector}).`)
       refresh()
     } catch (saveFailure) {
       if (mountedRef.current) setCameraError(saveFailure.message)
@@ -536,24 +639,20 @@ function LiveInspectionPage({ refresh }) {
   const hasPrediction = latestResult
     && (!latestResult.roi_status || latestResult.roi_status === 'detected')
   const frameSize = latestResult?.frame_size
-  const roiBox = latestResult?.roi_bbox
+  const roiBox    = latestResult?.roi_bbox
   const displayRoi = hasPrediction && frameSize && roiBox
-    ? {
-      x1: roiBox.x1 / frameSize.width,
-      y1: roiBox.y1 / frameSize.height,
-      x2: roiBox.x2 / frameSize.width,
-      y2: roiBox.y2 / frameSize.height,
-    }
+    ? { x1: roiBox.x1 / frameSize.width, y1: roiBox.y1 / frameSize.height,
+        x2: roiBox.x2 / frameSize.width, y2: roiBox.y2 / frameSize.height }
     : selectedRoi
 
   const detectionLabel = hasPrediction
-    ? latestResult.roi_source === 'yolo'
-      ? `YOLO auto-detect${latestResult.roi_confidence != null ? ` (${(latestResult.roi_confidence * 100).toFixed(0)}% conf)` : ''}`
-      : latestResult.roi_source === 'manual'
-        ? 'Manual ROI'
-        : latestResult.roi_source === 'contour'
-          ? 'Auto (contour)'
-          : (latestResult.roi_source ?? 'Auto')
+    ? latestResult.yolo_state
+      ? `YOLOv8n (${latestResult.yolo_state})`
+      : latestResult.roi_source === 'yolo'
+        ? `YOLO auto-detect${latestResult.roi_confidence != null ? ` (${(latestResult.roi_confidence * 100).toFixed(0)}% conf)` : ''}`
+        : latestResult.roi_source === 'manual' ? 'Manual ROI'
+        : latestResult.roi_source === 'contour' ? 'Auto (contour)'
+        : (latestResult.roi_source ?? 'Auto')
     : null
 
   const decisionDisplay = hasPrediction
@@ -561,6 +660,10 @@ function LiveInspectionPage({ refresh }) {
       : latestResult.decision === 'uncertain' ? 'Uncertain'
       : 'Normal'
     : null
+
+  const yoloDefects = hasPrediction && latestResult.detections
+    ? latestResult.detections.filter(d => d.is_defect && d.conf >= 0.25)
+    : []
 
   return (
     <section className="page-section live-inspection">
@@ -597,9 +700,11 @@ function LiveInspectionPage({ refresh }) {
             <select
               className="live-selector"
               value={detector}
-              onChange={(e) => setDetector(e.target.value)}
+              onChange={(e) => { setDetector(e.target.value); heatmapCounterRef.current = 0 }}
               disabled={inspectionActive || saving}
             >
+              <option value="hybrid">Hybrid YOLOv8n + DINOv2 (recommended)</option>
+              <option value="yolo">YOLOv8n Fast (YOLO only)</option>
               <option value="roboflow">Roboflow DINOv2 (bottles)</option>
               <option value="patchcore">PatchCore (MVTec)</option>
             </select>
@@ -646,10 +751,10 @@ function LiveInspectionPage({ refresh }) {
           )}
           <button className="button secondary" onClick={() => stopInspection()} disabled={!inspectionActive}>Stop Inspection</button>
           <button className="button primary" onClick={saveInspection} disabled={saving || frameBusy || (!autoDetect && !selectedRoi) || (!cameraActive && !latestFrameRef.current)}>
-            {saving ? 'Saving inspection…' : 'Capture and Save Inspection'}
+            {saving ? 'Saving inspection…' : 'Confirm and Save Inspection'}
           </button>
         </div>
-        <p className="live-status" role="status">{frameBusy ? 'Processing a camera frame…' : status}</p>
+        <p className="live-status" role="status">{frameBusy ? 'Processing camera frame…' : status}</p>
       </div>
       <div className="live-grid">
         <article className="panel">
@@ -661,11 +766,40 @@ function LiveInspectionPage({ refresh }) {
           <div className="panel-heading"><div><p className="eyebrow">LATEST PREDICTION</p><h3>Frame result</h3></div></div>
           {hasPrediction ? (
             <div className="live-metrics">
-              <p><span>Anomaly score</span><strong>{Number(latestResult.anomaly_score).toFixed(5)}</strong></p>
-              <p><span>Prediction</span><strong className={`live-decision ${latestResult.decision}`}>{decisionDisplay}</strong></p>
+              {latestResult.yolo_state && (
+                <p><span>YOLO state</span>
+                  <strong className={`yolo-state-badge yolo-state-${latestResult.yolo_state.toLowerCase().replace(' ', '-')}`}>
+                    {YOLO_STATE_LABELS[latestResult.yolo_state] || latestResult.yolo_state}
+                  </strong>
+                </p>
+              )}
+              <p><span>Decision</span><strong className={`live-decision ${latestResult.decision}`}>{decisionDisplay}</strong></p>
+              {latestResult.anomaly_score > 0 && (
+                <p><span>DINOv2 score {detector === 'hybrid' ? '(advisory)' : ''}</span><strong>{Number(latestResult.anomaly_score).toFixed(5)}</strong></p>
+              )}
               <p><span>Detection</span><strong>{detectionLabel}</strong></p>
               <p><span>Model</span><strong>{latestResult.model_name ?? latestResult.detector ?? detector}</strong></p>
+              {latestResult.inference_ms != null && (
+                <p><span>YOLO latency</span><strong>{Number(latestResult.inference_ms).toFixed(0)} ms</strong></p>
+              )}
+              {fps > 0 && <p><span>FPS</span><strong>{fps.toFixed(1)}</strong></p>}
               <p><span>Processing time</span><strong>{Number(latestResult.processing_time_seconds ?? latestResult._processing_time_seconds ?? 0).toFixed(2)} s</strong></p>
+              {yoloDefects.length > 0 && (
+                <div className="yolo-defect-list">
+                  <p className="eyebrow" style={{margin:'10px 0 6px'}}>DETECTED DEFECTS</p>
+                  {yoloDefects.map((d, i) => (
+                    <div key={i} className="yolo-defect-item">
+                      <span>{d.class_name}</span>
+                      <strong>{(d.conf * 100).toFixed(0)}%</strong>
+                    </div>
+                  ))}
+                </div>
+              )}
+              {hasPrediction && latestResult.detections?.length > 0 && yoloDefects.length === 0 && (
+                <div className="yolo-defect-list">
+                  <div className="yolo-defect-item yolo-normal-item"><span>No defects detected</span><strong>PASS</strong></div>
+                </div>
+              )}
             </div>
           ) : latestResult?.roi_status === 'no_bottle' ? (
             <Empty>No bottle detected. {autoDetect ? 'Center a bottle in view or switch to Manual ROI.' : 'Center one bottle in the camera view.'}</Empty>
@@ -677,11 +811,11 @@ function LiveInspectionPage({ refresh }) {
       <div className="live-grid live-visuals">
         {framePreviewUrl && (
           <figure className="panel">
-            <figcaption>{roiSelectionMode ? 'Drag to select the full bottle ROI' : 'Latest captured frame and ROI'}</figcaption>
+            <figcaption>{roiSelectionMode ? 'Drag to select the full bottle ROI' : 'Latest captured frame'}</figcaption>
             <RoiSelector
               src={framePreviewUrl}
               alt="Latest captured camera frame"
-              box={displayRoi}
+              box={!annotatedFrameUrl ? displayRoi : null}
               interactive={roiSelectionMode}
               onChange={(box) => {
                 setSelectedRoi(box)
@@ -691,15 +825,26 @@ function LiveInspectionPage({ refresh }) {
             />
           </figure>
         )}
+        {annotatedFrameUrl && (
+          <figure className="panel">
+            <figcaption>YOLO detections</figcaption>
+            <img src={annotatedFrameUrl} alt="Camera frame with YOLO bounding boxes" />
+          </figure>
+        )}
+        {hasPrediction && latestResult.heatmap_data_url && (
+          <figure className="panel"><figcaption>DINOv2 anomaly heatmap {detector === 'hybrid' ? '(advisory)' : ''}</figcaption><img src={latestResult.heatmap_data_url} alt="Anomaly heatmap" /></figure>
+        )}
+        {hasPrediction && latestResult.overlay_data_url && (
+          <figure className="panel"><figcaption>Heatmap overlay</figcaption><img src={latestResult.overlay_data_url} alt="ROI heatmap overlaid on the original frame" /></figure>
+        )}
         {hasPrediction && latestResult.roi_data_url && (
           <figure className="panel"><figcaption>Detected bottle ROI</figcaption><img src={latestResult.roi_data_url} alt="Cropped bottle region" /></figure>
         )}
-        {hasPrediction && <figure className="panel"><figcaption>ROI anomaly heatmap</figcaption><img src={latestResult.heatmap_data_url} alt="Anomaly heatmap mapped to the camera frame" /></figure>}
-        {hasPrediction && <figure className="panel"><figcaption>Full-frame heatmap overlay</figcaption><img src={latestResult.overlay_data_url} alt="ROI heatmap overlaid on the original frame" /></figure>}
       </div>
       {savedResult && (
         <div className="notice upload-result" role="status">
           Saved inspection {savedResult.inspection_id}: {savedResult.decision}, score {Number(savedResult.anomaly_score).toFixed(5)}.
+          {(detector === 'hybrid' || detector === 'yolo') && ' (Saved with DINOv2 for permanent record. Automatic tickets disabled for hybrid — confirm defects manually in the Review queue.)'}
         </div>
       )}
     </section>
@@ -1211,6 +1356,356 @@ function ReportsPage({ selectedId, setSelectedId, setError }) {
           {reportReady && <iframe className="report-frame" title="Printable inspection report" src={`/api/reports/${selectedId}/html`} />}
         </>
       )}
+    </section>
+  )
+}
+
+const AUDIT_RECOMMENDATION_CLASS = { PASS: 'normal', DEFECT: 'defect', REVIEW: 'uncertain' }
+const SAMPLE_QUESTIONS = [
+  'How many bottles were inspected today?',
+  'What is the overall defect rate?',
+  'Which defect type occurs most frequently?',
+  'Which inspections require human review?',
+  'Generate today\'s quality inspection report.',
+]
+
+function AuditPage({ setError }) {
+  const [inspections, setInspections]   = useState([])
+  const [selectedId, setSelectedId]     = useState('')
+  const [audit, setAudit]               = useState(null)
+  const [auditing, setAuditing]         = useState(false)
+  const [auditError, setAuditError]     = useState('')
+  const [auditHistory, setAuditHistory] = useState([]) // [{id, recommendation, timestamp}]
+
+  // Chat state
+  const [chatMessages, setChatMessages] = useState([])
+  const [chatInput, setChatInput]       = useState('')
+  const [chatLoading, setChatLoading]   = useState(false)
+  const chatEndRef                      = useRef(null)
+
+  useEffect(() => {
+    getInspections({ limit: 200 })
+      .then((data) => {
+        const rows = (data.items || []).slice().reverse()
+        setInspections(rows)
+        if (rows.length && !selectedId) setSelectedId(String(rows[0].id))
+      })
+      .catch((e) => setError(e.message))
+  }, [setError])
+
+  useEffect(() => {
+    chatEndRef.current?.scrollIntoView({ behavior: 'smooth' })
+  }, [chatMessages])
+
+  async function handleRunAudit() {
+    if (!selectedId || auditing) return
+    setAuditing(true)
+    setAuditError('')
+    setAudit(null)
+    try {
+      const result = await runAudit(selectedId)
+      setAudit(result)
+      setAuditHistory((h) => [
+        { id: selectedId, recommendation: result.audit_recommendation, timestamp: result.audit_timestamp },
+        ...h.filter((x) => x.id !== selectedId),
+      ].slice(0, 10))
+    } catch (e) {
+      setAuditError(e.message)
+    } finally {
+      setAuditing(false)
+    }
+  }
+
+  async function handleSendMessage(questionOverride) {
+    const question = (questionOverride || chatInput).trim()
+    if (!question || chatLoading) return
+    setChatInput('')
+    const userMsg = { role: 'user', text: question, ts: Date.now() }
+    setChatMessages((m) => [...m, userMsg])
+    setChatLoading(true)
+    try {
+      const result = await chatWithAssistant(question, selectedId || null)
+      setChatMessages((m) => [
+        ...m,
+        {
+          role: 'assistant',
+          text: result.answer,
+          llm_used: result.llm_used,
+          ts: Date.now(),
+        },
+      ])
+    } catch (e) {
+      setChatMessages((m) => [
+        ...m,
+        { role: 'assistant', text: `Error: ${e.message}`, error: true, ts: Date.now() },
+      ])
+    } finally {
+      setChatLoading(false)
+    }
+  }
+
+  const selectedInspection = inspections.find((r) => String(r.id) === String(selectedId))
+  const recClass = audit ? (AUDIT_RECOMMENDATION_CLASS[audit.audit_recommendation] || '') : ''
+
+  return (
+    <section className="page-section ai-auditor">
+      <div className="section-heading">
+        <div>
+          <p className="eyebrow">LANGRAPH + OLLAMA</p>
+          <h2>AI Quality Auditor</h2>
+        </div>
+      </div>
+      <p className="muted">
+        Select a saved inspection to run an AI audit. The auditor detects evidence conflicts,
+        evaluates the DINOv2 score against calibrated thresholds, and uses the LLM to generate
+        a structured explanation and recommended action.
+        Automatic rejection is disabled; the original decision is never changed.
+      </p>
+
+      {/* ── Inspection selector + controls ── */}
+      <div className="panel audit-controls">
+        <div className="live-selectors">
+          <label className="live-selector-label">
+            Inspection to audit
+            <select
+              className="live-selector audit-select"
+              value={selectedId}
+              onChange={(e) => { setSelectedId(e.target.value); setAudit(null); setAuditError('') }}
+              disabled={auditing}
+            >
+              {inspections.length === 0
+                ? <option value="">No inspections available</option>
+                : inspections.map((r) => (
+                    <option key={r.id} value={r.id}>
+                      #{r.id} · {r.decision} · score {Number(r.score).toFixed(4)} · {String(r.created_at || '').slice(0, 16)}
+                    </option>
+                  ))}
+            </select>
+          </label>
+        </div>
+        <div className="button-row">
+          <button
+            className="button primary"
+            onClick={handleRunAudit}
+            disabled={!selectedId || auditing}
+          >
+            {auditing ? 'Running AI Audit…' : 'Run AI Audit'}
+          </button>
+        </div>
+        {selectedInspection && (
+          <div className="audit-meta">
+            <span>ID <strong>{selectedInspection.id}</strong></span>
+            <span>Decision <strong className={`live-decision ${selectedInspection.decision}`}>{selectedInspection.decision}</strong></span>
+            <span>Score <strong>{Number(selectedInspection.score).toFixed(5)}</strong></span>
+            <span>Time <strong>{String(selectedInspection.created_at || '').slice(0, 19).replace('T', ' ')}</strong></span>
+          </div>
+        )}
+        {auditError && <div className="notice error" role="alert">{auditError}</div>}
+      </div>
+
+      {/* ── Audit results ── */}
+      {audit && (
+        <div className="audit-results">
+          <div className="audit-grid">
+            {/* Decision comparison */}
+            <article className="panel audit-decision-panel">
+              <div className="panel-heading">
+                <div><p className="eyebrow">AUDIT RESULT</p><h3>Recommendation</h3></div>
+              </div>
+              <div className="audit-decision-row">
+                <div className="audit-decision-cell">
+                  <p className="eyebrow">ORIGINAL DECISION</p>
+                  <span className={`audit-badge live-decision ${audit.original_decision}`}>
+                    {String(audit.original_decision || '').toUpperCase()}
+                  </span>
+                </div>
+                <div className="audit-arrow">→</div>
+                <div className="audit-decision-cell">
+                  <p className="eyebrow">AUDIT RECOMMENDATION</p>
+                  <span className={`audit-badge live-decision ${recClass}`}>
+                    {audit.audit_recommendation}
+                  </span>
+                </div>
+              </div>
+              <div className="audit-source-badge">
+                {audit.audit_source === 'llm'
+                  ? <span className="audit-source llm">LLM-generated · Ollama</span>
+                  : <span className="audit-source rule">Rule-based fallback</span>}
+                {audit.requires_human_review && (
+                  <span className="audit-source review-flag">Human review required</span>
+                )}
+              </div>
+              <p className="audit-evidence">{audit.evidence_summary}</p>
+            </article>
+
+            {/* Conflicts & FPs */}
+            <article className="panel">
+              <div className="panel-heading">
+                <div><p className="eyebrow">EVIDENCE ANALYSIS</p><h3>Conflicts &amp; flags</h3></div>
+              </div>
+              {audit.conflicts.length === 0 && audit.potential_false_positives.length === 0
+                ? <Empty>No conflicts detected. Evidence is consistent.</Empty>
+                : <>
+                    {audit.conflicts.length > 0 && (
+                      <>
+                        <p className="audit-label">Conflicts</p>
+                        <ul className="audit-list conflict-list">
+                          {audit.conflicts.map((c, i) => <li key={i}>{c}</li>)}
+                        </ul>
+                      </>
+                    )}
+                    {audit.potential_false_positives.length > 0 && (
+                      <>
+                        <p className="audit-label">Potential false positives</p>
+                        <ul className="audit-list fp-list">
+                          {audit.potential_false_positives.map((f, i) => <li key={i}>{f}</li>)}
+                        </ul>
+                      </>
+                    )}
+                  </>
+              }
+            </article>
+          </div>
+
+          {/* AI explanation */}
+          <article className="panel">
+            <div className="panel-heading">
+              <div><p className="eyebrow">AI EXPLANATION</p><h3>Analysis</h3></div>
+            </div>
+            <p className="audit-explanation">{audit.explanation}</p>
+            {audit.root_causes.length > 0 && (
+              <>
+                <p className="audit-label">Hypothetical root causes</p>
+                <ul className="audit-list">
+                  {audit.root_causes.map((c, i) => <li key={i}>{c}</li>)}
+                </ul>
+              </>
+            )}
+          </article>
+
+          {/* Corrective action */}
+          <article className="panel audit-action-panel">
+            <div className="panel-heading">
+              <div><p className="eyebrow">RECOMMENDED ACTION</p><h3>Corrective steps</h3></div>
+            </div>
+            <p className="audit-corrective-action">{audit.corrective_action}</p>
+            {audit.ticket && (
+              <div className="audit-ticket-info">
+                <p className="audit-label">Existing ticket</p>
+                <p>
+                  Defect type: <strong>{audit.ticket.defect_type}</strong> ·
+                  Severity: <strong>{audit.ticket.severity}</strong> ·
+                  Status: <strong>{audit.ticket.status}</strong>
+                </p>
+              </div>
+            )}
+            {audit.review && (
+              <div className="audit-ticket-info">
+                <p className="audit-label">Review record</p>
+                <p>
+                  Label: <strong>{audit.review.reviewer_label || 'pending'}</strong>
+                  {audit.review.reviewed_at && <> · Reviewed at: <strong>{String(audit.review.reviewed_at).slice(0, 16).replace('T', ' ')}</strong></>}
+                </p>
+              </div>
+            )}
+          </article>
+        </div>
+      )}
+
+      {/* ── Audit history ── */}
+      {auditHistory.length > 0 && (
+        <article className="panel">
+          <div className="panel-heading">
+            <div><p className="eyebrow">THIS SESSION</p><h3>Audit history</h3></div>
+          </div>
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr><th>Inspection</th><th>Recommendation</th><th>Time</th><th></th></tr>
+              </thead>
+              <tbody>
+                {auditHistory.map((h) => (
+                  <tr key={h.id}>
+                    <td>#{h.id}</td>
+                    <td><span className={`live-decision ${AUDIT_RECOMMENDATION_CLASS[h.recommendation] || ''}`}>{h.recommendation}</span></td>
+                    <td>{String(h.timestamp || '').slice(0, 16).replace('T', ' ')}</td>
+                    <td>
+                      <button className="button secondary" style={{ padding: '4px 10px', fontSize: '12px' }}
+                        onClick={() => { setSelectedId(String(h.id)); setAudit(null) }}>
+                        Select
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </article>
+      )}
+
+      {/* ── AI Quality Assistant ── */}
+      <article className="panel audit-chat-panel">
+        <div className="panel-heading">
+          <div><p className="eyebrow">CONVERSATIONAL AI</p><h3>AI Quality Assistant</h3></div>
+        </div>
+        <p className="muted" style={{ fontSize: '13px', marginBottom: '12px' }}>
+          Ask questions about inspection data. Statistics are computed from live records; the LLM explains the results.
+          {selectedId && <> Currently contextualised to inspection <strong>#{selectedId}</strong>.</>}
+        </p>
+
+        {/* Sample questions */}
+        <div className="chat-samples">
+          {SAMPLE_QUESTIONS.map((q) => (
+            <button key={q} className="chat-sample-btn" onClick={() => handleSendMessage(q)}>
+              {q}
+            </button>
+          ))}
+        </div>
+
+        {/* Message thread */}
+        <div className="chat-thread" role="log" aria-live="polite">
+          {chatMessages.length === 0 && (
+            <p className="empty" style={{ margin: '12px 0' }}>No messages yet. Ask a question above or click a suggestion.</p>
+          )}
+          {chatMessages.map((msg, i) => (
+            <div key={i} className={`chat-msg chat-msg-${msg.role}${msg.error ? ' chat-msg-error' : ''}`}>
+              <span className="chat-role">{msg.role === 'user' ? 'You' : 'AI Assistant'}</span>
+              <p className="chat-text">{msg.text}</p>
+              {msg.role === 'assistant' && !msg.error && (
+                <span className="chat-source">{msg.llm_used ? 'LLM · Ollama' : 'Computed data (LLM offline)'}</span>
+              )}
+            </div>
+          ))}
+          {chatLoading && (
+            <div className="chat-msg chat-msg-assistant">
+              <span className="chat-role">AI Assistant</span>
+              <p className="chat-text chat-thinking">Thinking…</p>
+            </div>
+          )}
+          <div ref={chatEndRef} />
+        </div>
+
+        {/* Input */}
+        <div className="chat-input-row">
+          <input
+            type="text"
+            className="chat-input"
+            placeholder="Ask about inspections, defect rates, trends…"
+            value={chatInput}
+            onChange={(e) => setChatInput(e.target.value)}
+            onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); handleSendMessage() } }}
+            disabled={chatLoading}
+            aria-label="Chat question"
+          />
+          <button
+            className="button primary"
+            onClick={() => handleSendMessage()}
+            disabled={!chatInput.trim() || chatLoading}
+          >
+            {chatLoading ? '…' : 'Ask'}
+          </button>
+        </div>
+      </article>
     </section>
   )
 }

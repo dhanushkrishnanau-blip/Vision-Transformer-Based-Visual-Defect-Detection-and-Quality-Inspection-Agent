@@ -20,6 +20,14 @@ PORT = 8001
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 
+# ── YOLOv8n fine-tuned checkpoint (Roboflow v5, 6-class) ─────────────────────
+_YOLO_V5_PATH = Path(__file__).resolve().parents[1] / "results" / "yolo_v5" / "yolov8n_clean" / "weights" / "best.pt"
+_CLASS_NAMES_V5 = ["bottle", "cap", "cap missing", "damaged plastic", "label", "label missing"]
+_DEFECT_IDS_V5 = frozenset({2, 3, 5})   # cap missing, damaged plastic, label missing
+_CONF_LOW_V5  = 0.25   # floor for state classification (matches test_v5_live.py)
+_HIGH_CONF_V5 = 0.50   # DEFECT threshold
+_CONF_MIN_V5  = 0.10   # model minimum — all detections returned to caller
+
 
 def _json_bytes(value: dict, status: int = 200) -> tuple[int, bytes]:
     return status, json.dumps(value, allow_nan=False).encode("utf-8")
@@ -83,6 +91,90 @@ class PatchcoreRequestHandler(BaseHTTPRequestHandler):
         except Exception as e:
             self._send_json(200, {"roi_status": "no_bottle", "reason": str(e)[:120]})
 
+    def _handle_yolo(self, payload: dict) -> None:
+        """Fine-tuned YOLOv8n inference on the full frame — returns state + all detections."""
+        image_path = payload.get("image_path")
+        if not isinstance(image_path, str):
+            self._send_json(400, {"detail": "image_path is required."})
+            return
+        try:
+            source = Path(image_path).resolve()
+        except (OSError, ValueError):
+            self._send_json(400, {"detail": "Invalid image_path."})
+            return
+        project_root = Path(__file__).resolve().parents[1]
+        try:
+            source.relative_to(project_root)
+        except ValueError:
+            self._send_json(403, {"detail": "Image path is outside the project directory."})
+            return
+        if not source.is_file():
+            self._send_json(404, {"detail": "Image file not found."})
+            return
+        try:
+            import cv2 as _cv2
+            import torch as _torch
+            from ultralytics import YOLO as _YOLO
+
+            if not hasattr(PatchcoreRequestHandler, "_yolo_v5") or PatchcoreRequestHandler._yolo_v5 is None:
+                if not _YOLO_V5_PATH.is_file():
+                    self._send_json(503, {"detail": f"best.pt not found: {_YOLO_V5_PATH}"})
+                    return
+                _dev = 0 if _torch.cuda.is_available() else "cpu"
+                PatchcoreRequestHandler._yolo_v5 = _YOLO(str(_YOLO_V5_PATH))
+                PatchcoreRequestHandler._yolo_v5_device = _dev
+                logger.info("YOLOv8n v5 loaded on device=%s", _dev)
+
+            t0 = time.perf_counter()
+            frame = _cv2.imread(str(source))
+            if frame is None:
+                self._send_json(422, {"detail": "Could not read image file."})
+                return
+            H, W = frame.shape[:2]
+
+            res = PatchcoreRequestHandler._yolo_v5.predict(
+                frame,
+                device=PatchcoreRequestHandler._yolo_v5_device,
+                conf=_CONF_MIN_V5,
+                verbose=False,
+                stream=False,
+            )[0]
+            inference_ms = (time.perf_counter() - t0) * 1000
+
+            detections = []
+            if len(res.boxes):
+                for box, conf_val, ci in zip(
+                    res.boxes.xyxy.cpu().numpy(),
+                    res.boxes.conf.cpu().numpy(),
+                    [int(c) for c in res.boxes.cls.cpu().numpy()],
+                ):
+                    detections.append({
+                        "box": [float(box[0]), float(box[1]), float(box[2]), float(box[3])],
+                        "conf": float(conf_val),
+                        "cls_id": ci,
+                        "class_name": _CLASS_NAMES_V5[ci] if ci < len(_CLASS_NAMES_V5) else str(ci),
+                        "is_defect": ci in _DEFECT_IDS_V5,
+                    })
+
+            defect_confs = [d["conf"] for d in detections if d["is_defect"] and d["conf"] >= _CONF_LOW_V5]
+            any_above_floor = any(d["conf"] >= _CONF_LOW_V5 for d in detections)
+            if defect_confs:
+                yolo_state = "DEFECT" if max(defect_confs) >= _HIGH_CONF_V5 else "REVIEW"
+            elif any_above_floor:
+                yolo_state = "PASS"
+            else:
+                yolo_state = "NO BOTTLE"
+
+            self._send_json(200, {
+                "yolo_state": yolo_state,
+                "detections": detections,
+                "frame_size": {"width": W, "height": H},
+                "inference_ms": inference_ms,
+            })
+        except Exception as exc:
+            logger.error("YOLOv8n v5 inference failed: %s", exc)
+            self._send_json(500, {"detail": f"YOLO inference failed: {str(exc)[:200]}"})
+
     def do_POST(self) -> None:
         path = urlparse(self.path).path
         if path == "/roi":
@@ -93,6 +185,15 @@ class PatchcoreRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(400, {"detail": "Invalid JSON."})
                 return
             self._handle_roi(payload)
+            return
+        if path == "/yolo":
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                payload = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+            except Exception:
+                self._send_json(400, {"detail": "Invalid JSON."})
+                return
+            self._handle_yolo(payload)
             return
         if path != "/predict":
             self._send_json(404, {"detail": "Endpoint was not found."})

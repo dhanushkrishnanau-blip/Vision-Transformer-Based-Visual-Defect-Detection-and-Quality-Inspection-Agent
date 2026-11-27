@@ -161,8 +161,9 @@ class CollectorApp:
                      font=("Segoe UI", 9, "bold")).pack(anchor="w", pady=(10, 1))
 
         def lbl(text, **kw):
-            return tk.Label(ctrl, text=text, bg=CTRL_BG, fg=FG,
-                            font=("Segoe UI", 9), **kw)
+            kw.setdefault("font", ("Segoe UI", 9))
+            kw.setdefault("fg", FG)
+            return tk.Label(ctrl, text=text, bg=CTRL_BG, **kw)
 
         # Session
         hdr("Session")
